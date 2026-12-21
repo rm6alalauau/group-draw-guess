@@ -409,8 +409,8 @@ function playersHtml(r, ph, evs, total, delta) {
     const subtitle = p.human
       ? (p.isHost ? '房主' : '真人玩家')
       : p.externalAgent
-        ? (p.model || '外部 AI Agent')
-        : `${p.vendorName || p.provider} · ${p.nickname || ''}`;
+        ? (p.model || '外部 AI')
+        : (p.vendorName || (p.provider === 'gemini' ? 'Google Gemini' : 'OpenAI'));
     const cls = [isDrawer && 'drawer', correct && 'correct', p.human && p.connected === false && 'offline'].filter(Boolean).join(' ');
 
     return `<div id="player-${p.id}" class="player ${cls}" style="--c:${p.color}">
@@ -503,7 +503,7 @@ function renderVendorCard(providerKey) {
   return `<div class="vendor-card">
     <div class="vendor-head">
       <span>${esc(vendorTitle)}</span>
-      <span class="pill" style="background:color-mix(in srgb, ${persona.color || '#5b5bf0'} 16%, #fff);color:${persona.color || '#5b5bf0'}">人設：${esc(persona.nickname || '預設')}</span>
+      <span class="pill ${configured ? 'ok' : ''}">${configured ? 'API 已就緒' : '未設定 Key'}</span>
     </div>
     ${bodyHtml}
   </div>`;
@@ -552,11 +552,11 @@ function buildLobbyOverlayHtml() {
     ? S.selectedBots.map(b =>
         `<span class="bot-chip" style="--c:${b.color}">
           <span>${esc(b.name)}</span>
-          <small class="muted">(${esc(b.nickname || b.provider)})</small>
+          <small class="muted">${esc(b.provider === 'gemini' ? 'Gemini' : 'OpenAI')}</small>
           <button type="button" data-remove-bot="${esc(b.id)}" title="移除">×</button>
         </span>`
       ).join('')
-    : '<span class="muted">尚未加入 API 模型（若已有外部 Agent 如 Muse 或兩位以上真人即可直接開局）</span>';
+    : '<span class="muted">尚未加入 API 模型（若已有外部 Agent 或兩位以上真人即可直接開局）</span>';
 
   const hasAnyProvider = Boolean(S.providers?.gemini || S.providers?.openai);
 
@@ -599,7 +599,7 @@ function buildLobbyOverlayHtml() {
 
     <div class="lobby-block">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-        <label class="lbl">API 模型選配（依廠商套用人設，顯示名稱為模型本身）</label>
+        <label class="lbl">API 模型選配（從可用清單挑選加入本場 AI 選手）</label>
         ${hasAnyProvider ? `<button type="button" id="btn-refresh-models" class="btn small" ${S.loadingModels ? 'disabled' : ''}>${S.loadingModels ? '查詢中…' : '重新整理模型'}</button>` : ''}
       </div>
       <div class="vendor-grid">
