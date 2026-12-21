@@ -1,0 +1,13 @@
+services:
+  draw-guess:
+    build: .
+    container_name: group-draw-guess
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - .env
+    volumes:
+      - ./logs:/app/logs
+      - ./words:/app/words
+      - ./bots.json:/app/bots.json:ro

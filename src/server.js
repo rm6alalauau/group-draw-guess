@@ -1,0 +1,350 @@
+// 群組專用你畫我猜 · HTTP + WebSocket 伺服器（純繁體中文）
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from 'ws';
+import { loadEnv } from './env.js';
+import { getProviderStatus } from './ai-providers.js';
+import { GameEngine } from './game-engine.js';
+import { BotRunner } from './bot-runner.js';
+import { renderCanvasToPng } from './canvas-render.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+loadEnv(ROOT);
+
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = process.env.HOST || '0.0.0.0';
+const PASSCODE = (process.env.ROOM_PASSCODE || '').trim();
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const LOG_DIR = path.join(ROOT, 'logs');
+
+const providerStatus = getProviderStatus();
+const engine = new GameEngine({ rootDir: ROOT, providerStatus });
+const botRunner = new BotRunner(engine);
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+};
+
+function sendJson(res, obj, status = 200) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  res.end(JSON.stringify(obj));
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', c => {
+      total += c.length;
+      if (total > 2 * 1024 * 1024) {
+        req.destroy();
+        reject(new Error('請求內容過大'));
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+function serveStatic(pathname, res) {
+  const isReplay = pathname.startsWith('/logs/');
+  const base = isReplay ? LOG_DIR : PUBLIC_DIR;
+  let rel;
+  try {
+    rel = isReplay
+      ? decodeURIComponent(pathname.slice('/logs/'.length))
+      : pathname === '/'
+        ? 'index.html'
+        : decodeURIComponent(pathname.slice(1));
+  } catch {
+    res.writeHead(400);
+    return res.end('Bad request');
+  }
+
+  const file = path.resolve(base, rel);
+  if (!file.startsWith(base + path.sep)) {
+    res.writeHead(403);
+    return res.end('Forbidden');
+  }
+
+  // 回放安全檢查：只允許讀取已結束的回合 JSON，不可偷看進行中的題目
+  if (isReplay) {
+    const validRel = /^\d{8}-\d{6}-\d{3}\/round-\d{2,}\.json$/.test(rel.replace(/\\/g, '/'));
+    const activeRoundFile = engine.game && engine.round && engine.round.phase !== 'ended'
+      ? path.join(engine.gameDir(), engine.roundFile(engine.round.no))
+      : null;
+    if (!validRel || (activeRoundFile && file === activeRoundFile)) {
+      res.writeHead(404);
+      return res.end('Not found');
+    }
+  }
+
+  if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+    res.writeHead(404);
+    return res.end('Not found');
+  }
+
+  res.writeHead(200, {
+    'content-type': MIME_TYPES[path.extname(file)] || 'application/octet-stream',
+    'cache-control': 'no-store',
+  });
+  fs.createReadStream(file).pipe(res);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  try {
+    if (url.pathname === '/api/bootstrap' && req.method === 'GET') {
+      return sendJson(res, {
+        passcodeRequired: Boolean(PASSCODE),
+        providers: providerStatus,
+        themes: [...engine.themes.values()].map(t => ({
+          id: t.id,
+          name: t.name,
+          description: t.description,
+          count: t.words.length,
+        })),
+      });
+    }
+
+    if (url.pathname === '/api/join' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      // 已持有效 token 重連時免再輸密碼
+      const existing = body.token ? engine.authHumanToken(body.token) : null;
+      if (!existing && PASSCODE && String(body.passcode ?? '').trim() !== PASSCODE) {
+        return sendJson(res, { error: '房間通關密碼錯誤' }, 401);
+      }
+      const player = engine.joinHuman({
+        name: body.name,
+        color: body.color,
+        token: body.token,
+      });
+      return sendJson(res, {
+        ok: true,
+        playerId: player.id,
+        token: player.token,
+        name: player.name,
+        color: player.color,
+        isHost: player.isHost,
+      });
+    }
+
+    if (url.pathname === '/api/canvas.png' && req.method === 'GET') {
+      const token = url.searchParams.get('token');
+      if (!engine.authHumanToken(token)) {
+        return sendJson(res, { error: '請先加入房間' }, 401);
+      }
+      const png = renderCanvasToPng(engine.round?.actions || [], Date.now(), 1.0);
+      res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
+      return res.end(png);
+    }
+
+    if (url.pathname === '/health') {
+      return sendJson(res, {
+        ok: true,
+        humans: engine.humans.size,
+        phase: engine.round?.phase || 'lobby',
+        providers: providerStatus,
+      });
+    }
+
+    serveStatic(url.pathname, res);
+  } catch (err) {
+    const status = err.status || 500;
+    if (status >= 500) console.error('[HTTP 錯誤]', err);
+    sendJson(res, { error: err.message || '伺服器錯誤' }, status);
+  }
+});
+
+// ===== WebSocket 即時同步 =====
+const wss = new WebSocketServer({ server, path: '/ws' });
+const socketsByPlayer = new Map(); // playerId -> Set<ws>
+
+function sendWs(ws, payload) {
+  if (ws.readyState === ws.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
+function broadcastState() {
+  for (const [playerId, set] of socketsByPlayer.entries()) {
+    const state = engine.stateForClient(playerId);
+    const serialized = JSON.stringify({ type: 'state', data: state });
+    for (const ws of set) {
+      if (ws.readyState === ws.OPEN) ws.send(serialized);
+    }
+  }
+}
+
+engine.on('broadcast', broadcastState);
+
+engine.on('actions-added', ({ actions, drawer }) => {
+  const msg = JSON.stringify({ type: 'actions', actions, drawer, serverNow: Date.now() });
+  for (const set of socketsByPlayer.values()) {
+    for (const ws of set) {
+      if (ws.readyState === ws.OPEN) ws.send(msg);
+    }
+  }
+});
+
+engine.on('live-stroke', ({ drawer, stroke }) => {
+  const msg = JSON.stringify({ type: 'live_stroke', drawer, stroke });
+  for (const [playerId, set] of socketsByPlayer.entries()) {
+    if (playerId === drawer) continue;
+    for (const ws of set) {
+      if (ws.readyState === ws.OPEN) ws.send(msg);
+    }
+  }
+});
+
+wss.on('connection', (ws, req) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const token = url.searchParams.get('token');
+  const human = engine.authHumanToken(token);
+  if (!human) {
+    sendWs(ws, { type: 'error', message: '連線憑證無效，請重新加入房間', code: 'UNAUTHORIZED' });
+    ws.close(4001, 'Unauthorized');
+    return;
+  }
+
+  const playerId = human.id;
+  if (!socketsByPlayer.has(playerId)) socketsByPlayer.set(playerId, new Set());
+  socketsByPlayer.get(playerId).add(ws);
+  engine.setHumanConnected(playerId, true);
+
+  sendWs(ws, { type: 'state', data: engine.stateForClient(playerId) });
+
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
+  ws.on('message', raw => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString('utf8'));
+    } catch {
+      return sendWs(ws, { type: 'toast', level: 'err', message: '訊息格式錯誤' });
+    }
+
+    try {
+      switch (msg.type) {
+        case 'ping':
+          sendWs(ws, { type: 'pong', serverNow: Date.now() });
+          break;
+        case 'update_settings':
+          engine.updateSettings(playerId, msg.settings || {});
+          break;
+        case 'start_match':
+          engine.startMatch(playerId);
+          break;
+        case 'return_lobby':
+          engine.returnToLobby(playerId);
+          break;
+        case 'new_round':
+          engine.newRound(playerId, msg.drawer || undefined);
+          break;
+        case 'force_start':
+          engine.forceStartRound(playerId);
+          break;
+        case 'end_round':
+          engine.endRound(playerId);
+          break;
+        case 'toggle_auto':
+          engine.toggleAutoPause(playerId, msg.paused);
+          break;
+        case 'transfer_host':
+          engine.transferHost(playerId, msg.targetId);
+          break;
+        case 'kick_player':
+          engine.kickHuman(playerId, msg.targetId);
+          break;
+        case 'choose_word':
+          engine.chooseWord(playerId, msg.word);
+          break;
+        case 'draw':
+          engine.draw(playerId, msg.actions);
+          break;
+        case 'live_stroke':
+          engine.updateLiveStroke(playerId, msg.stroke);
+          break;
+        case 'guess': {
+          const res = engine.guess(playerId, msg.text);
+          sendWs(ws, {
+            type: 'toast',
+            level: res.correct ? 'ok' : '',
+            message: res.message,
+          });
+          break;
+        }
+        case 'say':
+          engine.say(playerId, msg.text);
+          break;
+        case 'leave':
+          engine.leaveHuman(playerId);
+          ws.close(1000, 'Left');
+          break;
+        default:
+          sendWs(ws, { type: 'toast', level: 'err', message: '不支援的操作指令' });
+      }
+    } catch (err) {
+      sendWs(ws, { type: 'toast', level: 'err', message: err.message || '操作失敗' });
+    }
+  });
+
+  ws.on('close', () => {
+    const set = socketsByPlayer.get(playerId);
+    if (set) {
+      set.delete(ws);
+      if (set.size === 0) {
+        socketsByPlayer.delete(playerId);
+        engine.setHumanConnected(playerId, false);
+      }
+    }
+  });
+});
+
+// 100ms 遊戲倒數與自動流程
+setInterval(() => engine.tick(), 100);
+
+// WebSocket 心跳檢查（避免手機切背景後殘留殭屍連線）
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, 25_000);
+
+server.listen(PORT, HOST, () => {
+  console.log(`\n🎨 群組你畫我猜已啟動！`);
+  console.log(`   網址：http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
+  console.log(`   已載入題庫：${[...engine.themes.values()].map(t => `${t.name}(${t.words.length})`).join('、')}`);
+  console.log(`   AI 狀態：Gemini=${providerStatus.gemini ? '已就緒' : '未設定 Key'} ｜ OpenAI=${providerStatus.openai ? '已就緒' : '未設定 Key'}`);
+  console.log(`   房間密碼：${PASSCODE ? '已啟用' : '未設定（公開進入）'}\n`);
+});
+
+process.on('SIGINT', () => {
+  botRunner.stopAll();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  botRunner.stopAll();
+  process.exit(0);
+});

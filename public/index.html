@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>你畫我猜 · 群組同樂版</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235b5bf0' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><path d='M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z'/></svg>">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- 加入房間彈窗 -->
+  <div id="join-modal" class="modal-backdrop hidden">
+    <form id="join-form" class="modal-card" autocomplete="off">
+      <div class="modal-logo"><i data-icon="pen"></i></div>
+      <h1>你畫我猜 · 群組同樂版</h1>
+      <p class="modal-sub">與群組好友和 Gemini / ChatGPT AI 同場飆畫技！</p>
+
+      <label class="field">
+        <span>你的暱稱</span>
+        <input id="join-name" type="text" maxlength="14" placeholder="輸入暱稱（最多 14 字）" required>
+      </label>
+
+      <div class="field">
+        <span>頭像代表色</span>
+        <div id="join-colors" class="color-picks"></div>
+      </div>
+
+      <label id="passcode-field" class="field hidden">
+        <span>群組通關密碼</span>
+        <input id="join-passcode" type="password" maxlength="40" placeholder="請輸入房間密碼">
+      </label>
+
+      <div id="join-error" class="form-error hidden"></div>
+      <button type="submit" id="join-submit" class="btn primary full">進入房間</button>
+    </form>
+  </div>
+
+  <!-- 主介面 -->
+  <div id="app">
+    <header id="top">
+      <div id="round-info">
+        <span id="conn-dot" class="conn-dot" title="連線狀態"></span>
+        <span id="round-no">大廳準備中</span>
+        <span id="theme" class="chip">綜合日常</span>
+      </div>
+      <div id="word"></div>
+      <div class="top-right">
+        <div id="replay-controls" class="hidden">
+          <button type="button" id="replay-speed" class="btn small">1x</button>
+          <button type="button" id="replay-reveal" class="btn small">顯示答案</button>
+          <button type="button" id="replay-restart" class="btn small primary">重播</button>
+        </div>
+        <div id="timer">
+          <svg viewBox="0 0 48 48">
+            <circle class="track" cx="24" cy="24" r="21"/>
+            <circle id="timer-ring" cx="24" cy="24" r="21"/>
+          </svg>
+          <span id="time">75</span>
+        </div>
+        <button type="button" id="panel-toggle" class="icon-btn" title="房間面板與回放（H）">
+          <i data-icon="settings"></i>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <!-- 桌機左側：選手清單 -->
+      <aside id="players" class="pane-players"></aside>
+
+      <!-- 中央：畫板與工具列 -->
+      <section id="stage">
+        <div id="board-wrap">
+          <canvas id="board" width="800" height="600"></canvas>
+          <div id="mobile-speech" class="hidden"></div>
+          <div id="round-effects" aria-hidden="true"></div>
+          <div id="overlay"></div>
+        </div>
+        <div id="toolbar" class="off">
+          <div id="palette"></div>
+          <div class="sep"></div>
+          <div class="tool-group">
+            <button type="button" data-tool="pen" title="畫筆"><i data-icon="pen"></i></button>
+            <button type="button" data-tool="fill" title="油漆桶"><i data-icon="fill"></i></button>
+            <button type="button" data-tool="eraser" title="橡皮擦"><i data-icon="eraser"></i></button>
+          </div>
+          <div class="sep"></div>
+          <div class="tool-group">
+            <button type="button" data-size="3" title="細"><b style="width:5px;height:5px"></b></button>
+            <button type="button" data-size="7" title="中"><b style="width:10px;height:10px"></b></button>
+            <button type="button" data-size="14" title="粗"><b style="width:15px;height:15px"></b></button>
+            <button type="button" data-size="26" title="特粗"><b style="width:21px;height:21px"></b></button>
+          </div>
+          <div class="sep"></div>
+          <div class="tool-group">
+            <button type="button" data-act="undo" title="復原上一筆"><i data-icon="undo"></i></button>
+            <button type="button" data-act="clear" title="清空畫布"><i data-icon="trash"></i></button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 手機版切換分頁列（桌機隱藏） -->
+      <nav id="mobile-tabs">
+        <button type="button" data-tab="chat" class="on"><i data-icon="chat"></i>聊天猜題</button>
+        <button type="button" data-tab="players"><i data-icon="users"></i>選手 (<span id="mobile-player-count">0</span>)</button>
+        <button type="button" data-tab="panel"><i data-icon="settings"></i>房間／回放</button>
+      </nav>
+
+      <!-- 桌機右側：聊天室 -->
+      <aside id="chat" class="pane-chat">
+        <div id="chat-head">
+          <span><i data-icon="chat"></i>聊天與猜題</span>
+          <small id="chat-hint"></small>
+        </div>
+        <div id="feed"></div>
+        <form id="chat-form" autocomplete="off">
+          <div id="mode">
+            <button type="button" data-mode="guess">猜題</button>
+            <button type="button" data-mode="say">聊天</button>
+          </div>
+          <div id="input-row">
+            <input id="chat-input" maxlength="80" enterkeyhint="send" placeholder="輸入答案…">
+            <button type="submit" title="送出"><i data-icon="send"></i></button>
+          </div>
+        </form>
+      </aside>
+    </main>
+  </div>
+
+  <!-- 房間控制與回放抽屜面板 -->
+  <div id="drawer-backdrop" class="hidden"></div>
+  <aside id="drawer-panel" class="hidden">
+    <div class="drawer-head">
+      <b>房間面板與回放</b>
+      <button type="button" id="panel-close" class="icon-btn small"><i data-icon="x"></i></button>
+    </div>
+    <div id="drawer-body">
+      <section id="host-controls" class="drawer-section hidden">
+        <h3>房主快速控制</h3>
+        <div class="btn-grid">
+          <button type="button" class="btn" data-host="force_start">立即開局</button>
+          <button type="button" class="btn" data-host="end_round">結束本輪</button>
+          <button type="button" class="btn" data-host="toggle_auto" id="btn-auto">暫停自動</button>
+          <button type="button" class="btn danger" data-host="return_lobby">回到大廳</button>
+        </div>
+        <div class="host-row">
+          <select id="transfer-select"></select>
+          <button type="button" class="btn small" id="btn-transfer">轉移房主</button>
+        </div>
+      </section>
+
+      <section class="drawer-section">
+        <h3>本場與歷史回放</h3>
+        <div id="replay-list" class="replay-list">
+          <div class="muted">目前還沒有已完成的回合紀錄</div>
+        </div>
+      </section>
+
+      <section class="drawer-section">
+        <h3>個人資訊</h3>
+        <div class="me-row">
+          <span id="me-label">尚未加入</span>
+          <button type="button" class="btn small danger" id="btn-leave">離開房間</button>
+        </div>
+      </section>
+    </div>
+  </aside>
+
+  <div id="toasts"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

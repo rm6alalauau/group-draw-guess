@@ -1,0 +1,991 @@
+// 多人你畫我猜遊戲引擎（純繁體中文、大廳管理、計分、打碼、回放日誌）
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { CANVAS_W, CANVAS_H } from './canvas-render.js';
+
+const DRAW_SPEED = 400; // AI 畫筆與橡皮擦：每秒畫布像素數
+const GUESSER_POINTS = [5, 4, 3, 2, 1];
+const DRAWER_POINTS = 1;
+
+const AVATAR_COLORS = [
+  '#e84393', '#5b5bf0', '#0ea5e9', '#10b981', '#f59e0b',
+  '#ef4444', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316',
+];
+
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const isHex = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
+const secs = ms => Math.round(ms / 100) / 10;
+const shuffle = arr => arr.map(v => [Math.random(), v]).sort((a, b) => a[0] - b[0]).map(v => v[1]);
+
+// 純繁體中文正規化：去除空白、標點符號與常見繁體量詞前綴（不做簡繁轉換）
+export function normalizeAnswer(s) {
+  return String(s ?? '')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]/gu, '')
+    .replace(/^(一隻|一頭|一條|一匹|一個|一顆|一杯|一碗|一盤|一張|一把|一輛|一台|一座|是)/, '');
+}
+
+function fail(msg, status = 400) {
+  const err = new Error(msg);
+  err.status = status;
+  throw err;
+}
+
+function stamp() {
+  const d = new Date();
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${String(d.getMilliseconds()).padStart(3, '0')}`;
+}
+
+export function parseCustomWordsText(rawText) {
+  const list = [];
+  const seen = new Set();
+  for (const line of String(rawText ?? '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    // 支援格式：「題目」或「題目:別名1,別名2」或「題目：別名1、別名2」
+    const match = trimmed.match(/^([^:：]+)(?:[:：](.+))?$/);
+    if (!match) continue;
+    const word = match[1].trim().slice(0, 24);
+    if (!word || seen.has(word)) continue;
+    seen.add(word);
+    const alias = match[2]
+      ? match[2].split(/[,，、/]/).map(s => s.trim().slice(0, 24)).filter(Boolean)
+      : [];
+    list.push({ word, alias });
+  }
+  return list;
+}
+
+export class GameEngine extends EventEmitter {
+  constructor({ rootDir, providerStatus }) {
+    super();
+    this.rootDir = rootDir;
+    this.wordsDir = path.join(rootDir, 'words');
+    this.logDir = path.join(rootDir, 'logs');
+    this.botsFile = path.join(rootDir, 'bots.json');
+    this.providerStatus = providerStatus; // { gemini: bool, openai: bool }
+    fs.mkdirSync(this.logDir, { recursive: true });
+
+    this.themes = this.loadThemes();
+    this.bots = this.loadBots();
+
+    const defaultTheme = process.env.DEFAULT_THEME || 'general';
+    this.settings = {
+      themeId: this.themes.has(defaultTheme) ? defaultTheme : [...this.themes.keys()][0],
+      customThemeName: '群組自訂題庫',
+      customWords: [],
+      roundSeconds: clamp(Number(process.env.ROUND_SECONDS) || 75, 30, 180),
+      totalRounds: 0, // 0 代表自動依參賽人數 × 2
+      maxGuesses: Number(process.env.MAX_GUESSES ?? 5), // 0 代表不限次數
+      breakSeconds: clamp(Number(process.env.BREAK_SECONDS) || 8, 3, 20),
+      readySeconds: clamp(Number(process.env.READY_SECONDS) || 4, 2, 10),
+      chooseSeconds: clamp(Number(process.env.CHOOSE_SECONDS) || 15, 8, 30),
+    };
+
+    // 玩家管理
+    this.humans = new Map(); // id -> { id, name, color, token, connected, lastSeen, isHost, human: true }
+    this.tokenToHumanId = new Map();
+    this.enabledBotIds = new Set(
+      this.bots
+        .filter(b => b.enabledByDefault && this.providerStatus[b.provider])
+        .map(b => b.id)
+    );
+
+    // 遊戲狀態
+    this.game = null; // 進行中或已結束的比賽
+    this.round = null;
+    this.auto = null; // { action: 'next' | 'start' | 'auto-choose', at }
+    this.autoPaused = false;
+    this.liveStroke = null; // 當輪真人正在畫但尚未放開的即時筆畫預覽
+    this.historyGames = this.scanRecentReplays();
+  }
+
+  loadThemes() {
+    const map = new Map();
+    if (!fs.existsSync(this.wordsDir)) return map;
+    for (const file of fs.readdirSync(this.wordsDir).filter(f => f.endsWith('.json')).sort()) {
+      const id = file.slice(0, -5);
+      try {
+        const data = JSON.parse(fs.readFileSync(path.join(this.wordsDir, file), 'utf8'));
+        if (data?.name && Array.isArray(data.words) && data.words.length > 0) {
+          map.set(id, {
+            id,
+            name: data.name,
+            description: data.description || '',
+            words: data.words.map(w => ({ word: String(w.word).trim(), alias: Array.isArray(w.alias) ? w.alias : [] })),
+          });
+        }
+      } catch (err) {
+        console.error(`載入題庫失敗 ${file}:`, err.message);
+      }
+    }
+    return map;
+  }
+
+  loadBots() {
+    if (!fs.existsSync(this.botsFile)) return [];
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.botsFile, 'utf8'));
+      return raw.map(b => ({
+        ...b,
+        human: false,
+        configured: Boolean(this.providerStatus[b.provider]),
+      }));
+    } catch (err) {
+      console.error('載入 bots.json 失敗:', err.message);
+      return [];
+    }
+  }
+
+  scanRecentReplays() {
+    const list = [];
+    if (!fs.existsSync(this.logDir)) return list;
+    const dirs = fs.readdirSync(this.logDir, { withFileTypes: true })
+      .filter(d => d.isDirectory())
+      .map(d => d.name)
+      .sort()
+      .reverse()
+      .slice(0, 10);
+    for (const dir of dirs) {
+      const gPath = path.join(this.logDir, dir, 'game.json');
+      if (!fs.existsSync(gPath)) continue;
+      try {
+        const g = JSON.parse(fs.readFileSync(gPath, 'utf8'));
+        if (g.rounds?.length) {
+          list.push({
+            id: g.id,
+            theme: g.theme,
+            createdAt: g.createdAt,
+            rounds: g.rounds.map(r => ({ ...r, url: `/logs/${g.id}/${r.file}` })),
+          });
+        }
+      } catch { /* ignore */ }
+    }
+    return list;
+  }
+
+  getActiveTheme() {
+    if (this.settings.themeId === 'custom') {
+      return {
+        id: 'custom',
+        name: this.settings.customThemeName || '群組自訂題庫',
+        words: this.settings.customWords,
+      };
+    }
+    return this.themes.get(this.settings.themeId) || [...this.themes.values()][0];
+  }
+
+  // 回傳目前大廳或比賽中的參賽選手陣列
+  getLobbyPlayers() {
+    const humans = [...this.humans.values()].map(h => ({
+      id: h.id,
+      name: h.name,
+      color: h.color,
+      human: true,
+      isHost: h.isHost,
+      connected: h.connected,
+      model: h.isHost ? '房主' : '真人玩家',
+    }));
+    const bots = this.bots
+      .filter(b => this.enabledBotIds.has(b.id))
+      .map(b => ({
+        id: b.id,
+        name: b.name,
+        color: b.color,
+        human: false,
+        provider: b.provider,
+        model: b.model,
+        nickname: b.nickname,
+        style: b.style,
+        configured: b.configured,
+        connected: b.configured,
+      }));
+    return [...humans, ...bots];
+  }
+
+  getMatchPlayers() {
+    if (!this.game) return this.getLobbyPlayers();
+    // 保留比賽中已加入過的玩家，並同步即時連線與房主狀態
+    const byId = new Map();
+    for (const p of this.game.roster) {
+      if (p.human) {
+        const h = this.humans.get(p.id);
+        byId.set(p.id, {
+          ...p,
+          name: h?.name ?? p.name,
+          color: h?.color ?? p.color,
+          isHost: Boolean(h?.isHost),
+          connected: Boolean(h?.connected),
+          model: h?.isHost ? '房主' : '真人玩家',
+        });
+      } else {
+        byId.set(p.id, { ...p, connected: true });
+      }
+    }
+    return [...byId.values()];
+  }
+
+  getPlayerById(id) {
+    return this.getMatchPlayers().find(p => p.id === id)
+      || this.getLobbyPlayers().find(p => p.id === id)
+      || this.bots.find(b => b.id === id)
+      || null;
+  }
+
+  // ===== 玩家加入／斷線／房主管理 =====
+  joinHuman({ name, color, token }) {
+    // 嘗試用舊 token 重連
+    if (token && this.tokenToHumanId.has(token)) {
+      const existing = this.humans.get(this.tokenToHumanId.get(token));
+      if (existing) {
+        const cleanName = String(name ?? '').trim().slice(0, 14);
+        if (cleanName) existing.name = cleanName;
+        if (isHex(color)) existing.color = color;
+        existing.connected = true;
+        existing.lastSeen = Date.now();
+        this.ensureHost();
+        this.emitBroadcast();
+        return existing;
+      }
+    }
+
+    const cleanName = String(name ?? '').trim().slice(0, 14);
+    if (!cleanName) fail('請輸入暱稱');
+
+    const id = 'h_' + crypto.randomBytes(4).toString('hex');
+    const newToken = crypto.randomBytes(16).toString('hex');
+    const chosenColor = isHex(color)
+      ? color
+      : AVATAR_COLORS[this.humans.size % AVATAR_COLORS.length];
+
+    const player = {
+      id,
+      name: cleanName,
+      color: chosenColor,
+      token: newToken,
+      connected: true,
+      lastSeen: Date.now(),
+      isHost: this.humans.size === 0,
+      human: true,
+    };
+
+    this.humans.set(id, player);
+    this.tokenToHumanId.set(newToken, id);
+    this.ensureHost();
+
+    // 若比賽已經在進行中，中途加入的真人立即加入名單並可以猜題
+    if (this.game && !this.matchOver()) {
+      const entry = {
+        id: player.id,
+        name: player.name,
+        color: player.color,
+        human: true,
+        isHost: player.isHost,
+        model: player.isHost ? '房主' : '真人玩家',
+      };
+      this.game.roster.push(entry);
+      this.game.totals[player.id] = 0;
+      if (this.round && this.round.phase !== 'ended') {
+        this.round.totalsBefore[player.id] = 0;
+        if (this.round.drawer !== player.id) {
+          this.round.guesses[player.id] = { count: 0, rank: 0 };
+        }
+      }
+    }
+
+    this.emitBroadcast();
+    return player;
+  }
+
+  authHumanToken(token) {
+    if (!token || !this.tokenToHumanId.has(token)) return null;
+    const h = this.humans.get(this.tokenToHumanId.get(token));
+    if (h) h.lastSeen = Date.now();
+    return h || null;
+  }
+
+  setHumanConnected(playerId, connected) {
+    const h = this.humans.get(playerId);
+    if (!h) return;
+    h.connected = connected;
+    h.lastSeen = Date.now();
+    this.ensureHost();
+    this.emitBroadcast();
+  }
+
+  leaveHuman(playerId) {
+    const h = this.humans.get(playerId);
+    if (!h) return;
+    this.tokenToHumanId.delete(h.token);
+    this.humans.delete(playerId);
+    this.ensureHost();
+    this.emitBroadcast();
+  }
+
+  ensureHost() {
+    const onlineHumans = [...this.humans.values()].filter(h => h.connected);
+    const currentHost = [...this.humans.values()].find(h => h.isHost);
+    if (currentHost && currentHost.connected) return;
+    // 若房主不在線，過渡期由目前在線第一位接手
+    if (onlineHumans.length > 0) {
+      for (const h of this.humans.values()) h.isHost = false;
+      onlineHumans[0].isHost = true;
+    }
+  }
+
+  transferHost(actorId, targetId) {
+    this.assertHost(actorId);
+    const target = this.humans.get(targetId);
+    if (!target || !target.connected) fail('目標玩家不在線上');
+    for (const h of this.humans.values()) h.isHost = (h.id === targetId);
+    this.emitBroadcast();
+  }
+
+  kickHuman(actorId, targetId) {
+    this.assertHost(actorId);
+    if (actorId === targetId) fail('不能踢出自己');
+    this.leaveHuman(targetId);
+  }
+
+  assertHost(playerId) {
+    const h = this.humans.get(playerId);
+    if (!h || !h.isHost) fail('只有房主可以執行這個操作', 403);
+  }
+
+  // ===== 大廳設定 =====
+  updateSettings(actorId, patch) {
+    this.assertHost(actorId);
+    if (this.round?.phase === 'drawing') fail('本輪進行中無法修改設定，請等本輪結束');
+
+    if (patch.themeId !== undefined) {
+      if (patch.themeId !== 'custom' && !this.themes.has(patch.themeId)) {
+        fail('找不到指定的題庫主題');
+      }
+      this.settings.themeId = patch.themeId;
+    }
+    if (patch.customThemeName !== undefined) {
+      this.settings.customThemeName = String(patch.customThemeName).trim().slice(0, 20) || '群組自訂題庫';
+    }
+    if (patch.customWordsText !== undefined) {
+      this.settings.customWords = parseCustomWordsText(patch.customWordsText);
+    }
+    if (patch.roundSeconds !== undefined) {
+      this.settings.roundSeconds = clamp(Math.round(Number(patch.roundSeconds) || 75), 30, 180);
+    }
+    if (patch.totalRounds !== undefined) {
+      const n = Math.round(Number(patch.totalRounds) || 0);
+      this.settings.totalRounds = n <= 0 ? 0 : clamp(n, 1, 50);
+    }
+    if (patch.maxGuesses !== undefined) {
+      const n = Math.round(Number(patch.maxGuesses));
+      this.settings.maxGuesses = Number.isFinite(n) && n >= 0 ? clamp(n, 0, 20) : 5;
+    }
+    if (Array.isArray(patch.enabledBotIds)) {
+      const validIds = new Set(this.bots.map(b => b.id));
+      const next = new Set();
+      for (const id of patch.enabledBotIds) {
+        const bot = this.bots.find(b => b.id === id);
+        if (validIds.has(id) && bot?.configured) next.add(id);
+      }
+      this.enabledBotIds = next;
+    }
+
+    this.emitBroadcast();
+  }
+
+  // ===== 比賽與回合生命週期 =====
+  effectiveTotalRounds(rosterLen) {
+    if (this.settings.totalRounds > 0) return this.settings.totalRounds;
+    return Math.max(2, rosterLen * 2);
+  }
+
+  wordPool() {
+    if (!this.game) return [];
+    const used = new Set(this.game.usedWords);
+    return this.game.wordList.filter(w => !used.has(w.word));
+  }
+
+  matchOver() {
+    if (!this.game) return false;
+    return this.game.rounds.length >= this.game.totalRounds
+      || (this.round?.phase !== 'drawing' && this.wordPool().length === 0);
+  }
+
+  gameDir() {
+    return path.join(this.logDir, this.game.id);
+  }
+
+  roundFile(no) {
+    return `round-${String(no).padStart(2, '0')}.json`;
+  }
+
+  saveGame() {
+    if (!this.game) return;
+    fs.mkdirSync(this.gameDir(), { recursive: true });
+    const toSave = {
+      id: this.game.id,
+      theme: this.game.theme,
+      themeId: this.game.themeId,
+      createdAt: this.game.createdAt,
+      totalRounds: this.game.totalRounds,
+      totals: this.game.totals,
+      roster: this.game.roster,
+      rounds: this.game.rounds,
+      usedWords: this.game.usedWords,
+    };
+    fs.writeFileSync(path.join(this.gameDir(), 'game.json'), JSON.stringify(toSave, null, 2));
+  }
+
+  saveRound() {
+    if (!this.game || !this.round) return;
+    fs.mkdirSync(this.gameDir(), { recursive: true });
+    const payload = {
+      ...this.round,
+      players: this.getMatchPlayers(),
+    };
+    fs.writeFileSync(path.join(this.gameDir(), this.roundFile(this.round.no)), JSON.stringify(payload));
+  }
+
+  schedule(action, seconds) {
+    this.auto = this.autoPaused ? null : { action, at: Date.now() + seconds * 1000 };
+  }
+
+  startMatch(actorId) {
+    this.assertHost(actorId);
+    if (this.round?.phase === 'drawing') fail('本輪還在進行中，請先結束本輪');
+
+    const roster = this.getLobbyPlayers().filter(p => p.human ? p.connected : p.configured);
+    if (roster.length < 2) fail('至少需要 2 位參賽者（真人或已啟用的 AI）才能開局');
+
+    const theme = this.getActiveTheme();
+    if (!theme || theme.words.length < 3) {
+      fail(this.settings.themeId === 'custom'
+        ? '自訂題庫至少需要 3 個題目才能開局'
+        : '題庫題目數量不足');
+    }
+
+    const totalRounds = Math.min(this.effectiveTotalRounds(roster.length), theme.words.length);
+    const totals = Object.fromEntries(roster.map(p => [p.id, 0]));
+
+    this.game = {
+      id: stamp(),
+      theme: theme.name,
+      themeId: theme.id,
+      createdAt: Date.now(),
+      totalRounds,
+      roundSeconds: this.settings.roundSeconds,
+      maxGuesses: this.settings.maxGuesses,
+      roster,
+      totals,
+      rounds: [],
+      usedWords: [],
+      wordList: theme.words.map(w => ({ word: w.word, alias: w.alias ?? [] })),
+    };
+    this.round = null;
+    this.auto = null;
+    this.autoPaused = false;
+    this.liveStroke = null;
+    this.saveGame();
+
+    console.log(`[比賽] 新比賽 ${this.game.id}｜主題「${this.game.theme}」｜共 ${totalRounds} 輪｜選手 ${roster.map(p => p.name).join('、')}`);
+    this.newRoundInternal();
+  }
+
+  returnToLobby(actorId) {
+    this.assertHost(actorId);
+    if (this.round?.phase === 'drawing') {
+      this.endRoundInternal('host', false);
+    }
+    this.game = null;
+    this.round = null;
+    this.auto = null;
+    this.liveStroke = null;
+    this.historyGames = this.scanRecentReplays();
+    this.emitBroadcast();
+  }
+
+  newRound(actorId, drawerId) {
+    this.assertHost(actorId);
+    this.newRoundInternal(drawerId);
+  }
+
+  newRoundInternal(forcedDrawerId) {
+    if (!this.game) fail('請先開始一場新比賽');
+    if (this.round?.phase === 'drawing') fail('本輪還在進行中');
+    if (this.matchOver()) fail('本場比賽已結束，請開一場新比賽', 409);
+
+    const no = this.game.rounds.length + 1;
+    const eligibleDrawers = this.getMatchPlayers().filter(p => p.human ? p.connected : p.configured);
+    const poolDrawers = eligibleDrawers.length ? eligibleDrawers : this.game.roster;
+
+    let drawerObj = forcedDrawerId ? poolDrawers.find(p => p.id === forcedDrawerId) : null;
+    if (!drawerObj) {
+      drawerObj = poolDrawers[(no - 1) % poolDrawers.length];
+    }
+
+    const candidates = drawerObj.human
+      ? shuffle(this.wordPool()).slice(0, 3).map(w => w.word)
+      : [];
+
+    this.liveStroke = null;
+    this.round = {
+      no,
+      totalRounds: this.game.totalRounds,
+      roundSeconds: this.game.roundSeconds,
+      maxGuesses: this.game.maxGuesses,
+      theme: this.game.theme,
+      drawer: drawerObj.id,
+      candidates,
+      word: null,
+      alias: [],
+      phase: 'ready',
+      createdAt: Date.now(),
+      startAt: null,
+      endAt: null,
+      endedAt: null,
+      totalsBefore: { ...this.game.totals },
+      actions: [],
+      events: [],
+      guesses: Object.fromEntries(
+        this.game.roster
+          .filter(p => p.id !== drawerObj.id)
+          .map(p => [p.id, { count: 0, rank: 0 }])
+      ),
+    };
+    this.saveRound();
+
+    if (drawerObj.human) {
+      this.schedule('auto-choose', this.settings.chooseSeconds);
+    } else {
+      this.schedule('start', this.settings.readySeconds);
+    }
+
+    console.log(`[第 ${no} 輪] 準備中，畫手：${drawerObj.name}（${drawerObj.human ? '真人' : 'AI'}）`);
+    this.emitBroadcast();
+  }
+
+  chooseWord(playerId, word) {
+    if (!this.round || this.round.phase !== 'ready') fail('目前不在選題階段');
+    if (playerId !== this.round.drawer) fail('你不是本輪畫手', 403);
+    const p = this.getPlayerById(playerId);
+    if (!p?.human) fail('AI 畫手會自動抽題', 403);
+    if (!this.round.candidates.includes(word)) fail('請從候選題目中選擇一個');
+    const entry = this.game.wordList.find(w => w.word === word);
+    this.startRoundInternal(entry);
+    return { ok: true, word };
+  }
+
+  forceStartRound(actorId) {
+    this.assertHost(actorId);
+    if (!this.round || this.round.phase !== 'ready') fail('目前沒有待開始的回合');
+    const drawer = this.getPlayerById(this.round.drawer);
+    if (drawer?.human) {
+      const pick = this.round.candidates[0];
+      const entry = this.game.wordList.find(w => w.word === pick);
+      this.startRoundInternal(entry);
+    } else {
+      this.startRoundInternal();
+    }
+  }
+
+  startRoundInternal(wordEntry) {
+    if (!this.round || this.round.phase !== 'ready') return;
+    let entry = wordEntry;
+    if (!entry) {
+      const pool = this.wordPool();
+      if (!pool.length) {
+        this.auto = null;
+        this.emitBroadcast();
+        return;
+      }
+      entry = pool[crypto.randomInt(pool.length)];
+    }
+
+    this.round.word = entry.word;
+    this.round.alias = entry.alias ?? [];
+    this.round.phase = 'drawing';
+    this.round.startAt = Date.now();
+    this.round.endAt = this.round.startAt + this.round.roundSeconds * 1000;
+    this.auto = null;
+    this.liveStroke = null;
+
+    this.game.usedWords.push(this.round.word);
+    this.saveGame();
+    this.addEvent({ type: 'start', player: this.round.drawer });
+
+    console.log(`[第 ${this.round.no} 輪] 正式開局！`);
+    this.emitBroadcast();
+    this.emit('round-start', { game: this.game, round: this.round });
+  }
+
+  endRound(actorId) {
+    this.assertHost(actorId);
+    this.endRoundInternal('host', true);
+  }
+
+  endRoundInternal(reason, scheduleNext = true) {
+    if (!this.round || this.round.phase !== 'drawing') return;
+    this.round.phase = 'ended';
+    this.round.endedAt = reason === 'time' ? this.round.endAt : Date.now();
+    this.liveStroke = null;
+
+    const scores = this.roundScores();
+    this.addEvent({ type: 'end', reason, scores });
+    for (const [id, v] of Object.entries(scores)) {
+      this.game.totals[id] = (this.game.totals[id] || 0) + v;
+    }
+    this.game.rounds.push({
+      no: this.round.no,
+      drawer: this.round.drawer,
+      word: this.round.word,
+      file: this.roundFile(this.round.no),
+      scores,
+    });
+    this.saveRound();
+    this.saveGame();
+    this.historyGames = this.scanRecentReplays();
+
+    if (scheduleNext && !this.matchOver()) {
+      this.schedule('next', this.settings.breakSeconds);
+    } else {
+      this.auto = null;
+    }
+
+    console.log(`[第 ${this.round.no} 輪] 結束（${reason}），答案「${this.round.word}」`);
+    this.emitBroadcast();
+    this.emit('round-end', { game: this.game, round: this.round, reason });
+  }
+
+  toggleAutoPause(actorId, paused) {
+    this.assertHost(actorId);
+    this.autoPaused = Boolean(paused);
+    if (this.autoPaused) {
+      this.auto = null;
+    } else if (!this.auto && this.round?.phase === 'ended' && !this.matchOver()) {
+      this.schedule('next', this.settings.breakSeconds);
+    } else if (!this.auto && this.round?.phase === 'ready') {
+      const d = this.getPlayerById(this.round.drawer);
+      this.schedule(d?.human ? 'auto-choose' : 'start', d?.human ? this.settings.chooseSeconds : this.settings.readySeconds);
+    }
+    this.emitBroadcast();
+  }
+
+  // ===== 計分、事件、猜詞、聊天 =====
+  roundScores(r = this.round) {
+    const s = Object.fromEntries((this.game?.roster || []).map(p => [p.id, 0]));
+    if (!r) return s;
+    for (const e of r.events) {
+      if (e.type !== 'correct') continue;
+      s[e.player] = (s[e.player] || 0) + e.points;
+      s[r.drawer] = (s[r.drawer] || 0) + e.drawerPoints;
+    }
+    return s;
+  }
+
+  totalsNow() {
+    if (!this.game) return {};
+    if (!this.round || this.round.phase === 'ended') return { ...this.game.totals };
+    const s = { ...this.round.totalsBefore };
+    for (const [id, v] of Object.entries(this.roundScores())) {
+      s[id] = (s[id] || 0) + v;
+    }
+    return s;
+  }
+
+  addEvent(e) {
+    e.id = this.round.events.length + 1;
+    e.at = Date.now();
+    this.round.events.push(e);
+    this.saveRound();
+    return e;
+  }
+
+  mask(text, withCandidates = false) {
+    if (!this.round) return String(text);
+    const words = [
+      this.round.word,
+      ...(this.round.alias || []),
+      ...(withCandidates ? (this.round.candidates || []) : []),
+    ]
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+
+    let out = String(text);
+    for (const w of words) {
+      const escaped = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      out = out.replace(new RegExp(escaped, 'gi'), '＊'.repeat([...w].length));
+    }
+    return out;
+  }
+
+  guess(playerId, rawText) {
+    if (!this.round || this.round.phase !== 'drawing') fail('目前不在作畫階段，無法猜題');
+    if (playerId === this.round.drawer) fail('你是本輪畫手，不能猜題');
+
+    if (!this.round.guesses[playerId]) {
+      this.round.guesses[playerId] = { count: 0, rank: 0 };
+    }
+    const g = this.round.guesses[playerId];
+    if (g.rank) fail('你已經猜對了，本輪不能再猜');
+
+    const limit = this.round.maxGuesses;
+    if (limit > 0 && g.count >= limit) fail('本輪猜題次數已用完');
+
+    const text = String(rawText ?? '').trim().slice(0, 30);
+    if (!text) fail('請輸入答案');
+
+    g.count++;
+    const left = limit > 0 ? limit - g.count : -1;
+
+    const normalizedInput = normalizeAnswer(text);
+    const candidates = [this.round.word, ...(this.round.alias || [])];
+    const isCorrect = Boolean(normalizedInput) && candidates.some(w => normalizeAnswer(w) === normalizedInput);
+
+    if (isCorrect) {
+      g.rank = Object.values(this.round.guesses).filter(x => x.rank).length + 1;
+      const points = GUESSER_POINTS[g.rank - 1] ?? 1;
+      this.addEvent({
+        type: 'correct',
+        player: playerId,
+        text,
+        rank: g.rank,
+        points,
+        drawerPoints: DRAWER_POINTS,
+      });
+
+      const activeGuessers = this.getMatchPlayers()
+        .filter(p => p.id !== this.round.drawer && (p.human ? p.connected : p.configured));
+      const allCorrect = activeGuessers.length > 0
+        && activeGuessers.every(p => this.round.guesses[p.id]?.rank > 0);
+
+      if (allCorrect) {
+        this.endRoundInternal('all', true);
+      } else {
+        this.emitBroadcast();
+      }
+      return { correct: true, rank: g.rank, points, message: `猜對了！第 ${g.rank} 位答對，+${points} 分` };
+    }
+
+    const shown = this.mask(text, false);
+    this.addEvent({ type: 'guess', player: playerId, text: shown });
+    this.emitBroadcast();
+
+    const msg = limit === 0
+      ? '不對喔，再試試看！'
+      : left > 0
+        ? `不對喔，還剩 ${left} 次機會`
+        : '不對喔，本輪猜題次數已用完';
+    return { correct: false, guessesLeft: left, message: msg };
+  }
+
+  say(playerId, rawText) {
+    if (!this.round) fail('尚未開始回合');
+    const text = String(rawText ?? '').trim().slice(0, 80);
+    if (!text) fail('發言內容不能為空');
+    const shown = this.mask(text, playerId === this.round.drawer);
+    this.addEvent({ type: 'say', player: playerId, text: shown });
+    this.emitBroadcast();
+    return { ok: true, text: shown };
+  }
+
+  // ===== 繪圖動作處理 =====
+  cleanPoint(p) {
+    if (!Array.isArray(p) || !Number.isFinite(+p[0]) || !Number.isFinite(+p[1])) {
+      fail('座標格式應為 [x, y]');
+    }
+    return [
+      Math.round(clamp(+p[0], 0, CANVAS_W) * 10) / 10,
+      Math.round(clamp(+p[1], 0, CANVAS_H) * 10) / 10,
+    ];
+  }
+
+  cleanAction(a) {
+    const tool = a?.tool;
+    if (tool === 'undo' || tool === 'clear') return { tool };
+    if (tool === 'fill') {
+      const color = (a.color ?? '#000000').toLowerCase();
+      if (!isHex(color)) fail(`顏色格式應為 #rrggbb：${color}`);
+      return { tool, color, at: this.cleanPoint(a.at) };
+    }
+    if (tool === 'pen' || tool === 'eraser') {
+      if (!Array.isArray(a.points) || !a.points.length) fail('points 不能為空');
+      const pts = a.points.slice(0, 2000).map(pt => this.cleanPoint(pt));
+      const color = tool === 'eraser' ? '#ffffff' : (a.color ?? '#000000').toLowerCase();
+      if (!isHex(color)) fail(`顏色格式應為 #rrggbb：${color}`);
+      const size = clamp(Math.round(+a.size || (tool === 'eraser' ? 20 : 6)), 1, 48);
+      return { tool, color, size, points: pts };
+    }
+    fail(`不支援的工具：${tool}`);
+  }
+
+  actionDuration(action) {
+    if (action.tool === 'fill') return 260;
+    if (!action.points) return 180;
+    let dist = 0;
+    for (let i = 1; i < action.points.length; i++) {
+      dist += Math.hypot(
+        action.points[i][0] - action.points[i - 1][0],
+        action.points[i][1] - action.points[i - 1][1]
+      );
+    }
+    return dist ? Math.max(60, Math.round((dist / DRAW_SPEED) * 1000)) : 80;
+  }
+
+  updateLiveStroke(playerId, stroke) {
+    if (!this.round || this.round.phase !== 'drawing' || playerId !== this.round.drawer) return;
+    if (!stroke) {
+      this.liveStroke = null;
+    } else {
+      try {
+        this.liveStroke = this.cleanAction(stroke);
+      } catch {
+        return;
+      }
+    }
+    this.emit('live-stroke', { drawer: playerId, stroke: this.liveStroke });
+  }
+
+  draw(playerId, actions) {
+    if (!this.round || this.round.phase !== 'drawing') fail('目前不在作畫階段');
+    if (playerId !== this.round.drawer) fail('你不是本輪畫手', 403);
+    if (!Array.isArray(actions) || !actions.length) fail('筆畫清單不能為空');
+
+    const player = this.getPlayerById(playerId);
+    const isHuman = Boolean(player?.human);
+    const cleaned = actions.map(a => this.cleanAction(a));
+    const now = Date.now();
+    const prevEnd = this.round.actions.at(-1)?.end ?? this.round.startAt;
+    let next = Math.max(now, prevEnd);
+
+    const added = cleaned.map((act, i) => {
+      const dur = isHuman
+        ? Math.min(Math.max(0, +actions[i].duration || 0), this.round.roundSeconds * 1000)
+        : this.actionDuration(act);
+      const start = isHuman ? Math.max(prevEnd, now - dur) : next;
+      const end = isHuman ? now : start + dur;
+      next = end;
+      return { id: this.round.actions.length + i + 1, ...act, start, end };
+    });
+
+    this.round.actions.push(...added);
+    if (isHuman) this.liveStroke = null;
+    this.saveRound();
+
+    this.emit('actions-added', { actions: added, drawer: playerId });
+    return {
+      ok: true,
+      accepted: added.length,
+      actions: added,
+      finishInSeconds: secs(Math.max(0, next - now)),
+      timeLeft: secs(Math.max(0, this.round.endAt - now)),
+    };
+  }
+
+  // ===== 每 100ms 心跳檢查倒數與自動流程 =====
+  tick() {
+    const now = Date.now();
+    if (this.round?.phase === 'drawing' && now >= this.round.endAt) {
+      this.endRoundInternal('time', true);
+    }
+    if (this.auto && now >= this.auto.at) {
+      const { action } = this.auto;
+      this.auto = null;
+      try {
+        if (action === 'next') this.newRoundInternal();
+        else if (action === 'start') this.startRoundInternal();
+        else if (action === 'auto-choose' && this.round?.phase === 'ready') {
+          const pick = this.round.candidates[0];
+          const entry = this.game.wordList.find(w => w.word === pick);
+          this.startRoundInternal(entry);
+        }
+      } catch (err) {
+        console.warn('[自動流程跳過]', err.message);
+      }
+    }
+  }
+
+  // ===== 序列化狀態給各客戶端（自動隱藏猜手不該看到的答案） =====
+  roundViewFor(viewerId) {
+    if (!this.round) return null;
+    const r = {
+      ...this.round,
+      wordLength: this.round.word ? [...this.round.word].length : 0,
+    };
+    const isDrawer = viewerId === this.round.drawer;
+    if (!isDrawer && this.round.phase !== 'ended') {
+      r.word = null;
+      r.alias = [];
+      r.candidates = [];
+      r.events = this.round.events.map(e => (e.type === 'correct' ? { ...e, text: undefined } : e));
+    }
+    return r;
+  }
+
+  stateForClient(viewerId) {
+    const players = this.getMatchPlayers();
+    const me = this.humans.get(viewerId);
+    return {
+      serverNow: Date.now(),
+      you: viewerId || null,
+      isHost: Boolean(me?.isHost),
+      phase: this.round ? this.round.phase : 'lobby',
+      config: {
+        width: CANVAS_W,
+        height: CANVAS_H,
+        drawSpeed: DRAW_SPEED,
+        roundSeconds: this.game?.roundSeconds ?? this.settings.roundSeconds,
+        totalRounds: this.game?.totalRounds ?? this.effectiveTotalRounds(players.length),
+        maxGuesses: this.game?.maxGuesses ?? this.settings.maxGuesses,
+      },
+      settings: {
+        themeId: this.settings.themeId,
+        customThemeName: this.settings.customThemeName,
+        customWordsCount: this.settings.customWords.length,
+        roundSeconds: this.settings.roundSeconds,
+        totalRounds: this.settings.totalRounds,
+        maxGuesses: this.settings.maxGuesses,
+        enabledBotIds: [...this.enabledBotIds],
+      },
+      themes: [...this.themes.values()].map(t => ({
+        id: t.id,
+        name: t.name,
+        description: t.description,
+        count: t.words.length,
+      })),
+      bots: this.bots.map(b => ({
+        id: b.id,
+        name: b.name,
+        provider: b.provider,
+        model: b.model,
+        color: b.color,
+        nickname: b.nickname,
+        style: b.style,
+        configured: b.configured,
+        enabled: this.enabledBotIds.has(b.id),
+      })),
+      players,
+      game: this.game
+        ? {
+            id: this.game.id,
+            theme: this.game.theme,
+            totals: this.game.totals,
+            totalRounds: this.game.totalRounds,
+            matchOver: this.matchOver(),
+            rounds: this.game.rounds.map(r => ({ ...r, url: `/logs/${this.game.id}/${r.file}` })),
+          }
+        : null,
+      round: this.roundViewFor(viewerId),
+      liveStroke: this.liveStroke,
+      auto: this.auto,
+      autoPaused: this.autoPaused,
+      replays: this.historyGames,
+    };
+  }
+
+  emitBroadcast() {
+    this.emit('broadcast');
+  }
+}
