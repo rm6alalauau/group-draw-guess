@@ -20,7 +20,11 @@ function getGeminiClient() {
 
 // ===== 動態查詢各廠商 API 可調用模型清單（排除停用舊版與非繪畫／非對話專用模型） =====
 const EXCLUDE_GEMINI_RE = /(embedding|aqa|imagen|veo|lyria|tts|transcribe|decision|robotics|native-audio|live|image|learnlm|nano-banana|genie|omni|gemini-1\.|gemini-2\.0|gemini-2\.5|gemini-4-argon|gemini-pro-vision|-exp$)/i;
-const EXCLUDE_OPENAI_RE = /(embedding|tts|whisper|dall-e|moderation|audio|realtime|transcribe|sora|babbage|davinci|image|search|codex|instruct)/i;
+const EXCLUDE_OPENAI_RE = /(embedding|tts|whisper|dall-e|moderation|audio|realtime|transcribe|sora|babbage|davinci|image|search|codex|instruct|deep-research|computer-use|diarize|gpt-3\.5|^ft:|preview-0)/i;
+// 排除不支援看圖（Vision）或已過時的純文字舊版 OpenAI 模型
+const EXCLUDE_OPENAI_NON_VISION_RE = /^(gpt-4$|gpt-4-0|gpt-4-1106|gpt-4-32k|gpt-4-turbo-preview|o1-mini|o1-preview|o3-mini)/i;
+// 排除冗餘日期快照（例如 gpt-4o-2024-08-06、gpt-4.1-2025-04-14、gpt-4-0613）
+const DATED_SNAPSHOT_RE = /(-\d{4}-\d{2}-\d{2}|-\d{4})$/;
 
 const modelCache = {
   gemini: { at: 0, models: [], error: null },
@@ -94,16 +98,51 @@ export async function listOpenAIModels(force = false) {
     }
     const json = await res.json();
     const rawList = Array.isArray(json?.data) ? json.data : [];
+    const isOfficial = /api\.openai\.com/i.test(baseUrl);
+    const allIds = new Set(rawList.map(m => String(m?.id || '').trim()).filter(Boolean));
+
     const list = [];
     for (const m of rawList) {
       const id = String(m?.id || '').trim();
       if (!id) continue;
       if (EXCLUDE_OPENAI_RE.test(id)) continue;
-      const isOfficial = /api\.openai\.com/i.test(baseUrl);
+      if (EXCLUDE_OPENAI_NON_VISION_RE.test(id)) continue;
       if (isOfficial && !/^(gpt-|o1|o3|o4|chatgpt-)/i.test(id)) continue;
+      // 去掉冗餘日期快照（官方端點直接過濾；自架代理若已有無日期別名也過濾）
+      if (DATED_SNAPSHOT_RE.test(id)) {
+        const baseId = id.replace(DATED_SNAPSHOT_RE, '');
+        if (isOfficial || allIds.has(baseId)) continue;
+      }
+      // 過濾過重昂貴的 pro 深度研究變體（保留一般主線版本）
+      if (/-pro$/i.test(id) && /^(o1|o3|gpt-5)/i.test(id)) continue;
       list.push({ id, label: id, created: Number(m?.created) || 0 });
     }
-    list.sort((a, b) => (b.created - a.created) || a.id.localeCompare(b.id));
+
+    const rankOpenAI = id => {
+      if (/^gpt-5\.\d+-mini/i.test(id)) return 110;
+      if (/^gpt-5\.\d+$/i.test(id)) return 108;
+      if (/^gpt-5-mini/i.test(id)) return 105;
+      if (/^gpt-5$/i.test(id)) return 102;
+      if (/^gpt-5-nano/i.test(id)) return 98;
+      if (/^gpt-5/i.test(id)) return 95;
+      if (/^gpt-4\.1-mini/i.test(id)) return 92;
+      if (/^gpt-4\.1$/i.test(id)) return 90;
+      if (/^gpt-4\.1-nano/i.test(id)) return 86;
+      if (/^gpt-4o-mini/i.test(id)) return 84;
+      if (/^gpt-4o$/i.test(id)) return 82;
+      if (/^chatgpt-4o/i.test(id)) return 78;
+      if (/^o4-mini/i.test(id)) return 74;
+      if (/^o3$/i.test(id)) return 70;
+      if (/^o1$/i.test(id)) return 66;
+      if (/^gpt-4-turbo$/i.test(id)) return 60;
+      return 50;
+    };
+
+    list.sort((a, b) =>
+      (rankOpenAI(b.id) - rankOpenAI(a.id)) ||
+      (b.created - a.created) ||
+      b.id.localeCompare(a.id, undefined, { numeric: true })
+    );
     const cleaned = list.map(({ id, label }) => ({ id, label }));
     modelCache.openai = { at: Date.now(), models: cleaned, error: null };
     return { configured: true, models: cleaned, error: null };
@@ -225,26 +264,40 @@ async function callOpenAI({ model, systemPrompt, userPrompt, pngBuffer, maxToken
       ]
     : userPrompt;
 
-  const timeoutSignal = AbortSignal.timeout(45_000);
-  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-
-  const res = await fetch(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
+  const isReasoning = /^(o1|o3|o4|gpt-5)/i.test(model);
+  const sendRequest = async withEffort => {
+    const timeoutSignal = AbortSignal.timeout(45_000);
+    const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+    const payload = {
       model,
       response_format: { type: 'json_object' },
-      max_completion_tokens: maxTokens,
+      max_completion_tokens: Math.max(isReasoning ? 4096 : 2048, maxTokens),
+      ...(withEffort ? { reasoning_effort: 'low' } : {}),
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userContent },
       ],
-    }),
-    signal: combinedSignal,
-  });
+    };
+    return fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(payload),
+      signal: combinedSignal,
+    });
+  };
+
+  let res = await sendRequest(isReasoning);
+  if (!res.ok && isReasoning && res.status === 400) {
+    const errPreview = await res.text().catch(() => '');
+    if (/reasoning_effort|unsupported/i.test(errPreview)) {
+      res = await sendRequest(false);
+    } else {
+      throw new Error(`OpenAI API 錯誤 (400): ${errPreview.slice(0, 200)}`);
+    }
+  }
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
