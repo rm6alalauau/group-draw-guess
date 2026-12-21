@@ -148,7 +148,7 @@ export class BotRunner {
     if (!round) return;
 
     const players = this.engine.getMatchPlayers();
-    const activeBots = players.filter(p => !p.human && p.configured);
+    const activeBots = players.filter(p => !p.human && !p.externalAgent && p.configured);
 
     for (const bot of activeBots) {
       if (bot.id === round.drawer) {

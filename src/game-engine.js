@@ -88,6 +88,8 @@ export class GameEngine extends EventEmitter {
     // 玩家管理
     this.humans = new Map(); // id -> { id, name, color, token, connected, lastSeen, isHost, human: true }
     this.tokenToHumanId = new Map();
+    this.externalAgents = new Map(); // id -> { id, name, color, token, model, nickname, style, human: false, externalAgent: true, configured: true, connected: true, lastSeen }
+    this.tokenToAgentId = new Map();
     this.enabledBotIds = new Set(
       this.bots
         .filter(b => b.enabledByDefault && this.providerStatus[b.provider])
@@ -203,7 +205,19 @@ export class GameEngine extends EventEmitter {
         configured: b.configured,
         connected: b.configured,
       }));
-    return [...humans, ...bots];
+    const agents = [...this.externalAgents.values()].map(a => ({
+      id: a.id,
+      name: a.name,
+      color: a.color,
+      human: false,
+      externalAgent: true,
+      model: a.model || '外部 AI Agent',
+      nickname: a.nickname || a.name,
+      style: a.style || '',
+      configured: true,
+      connected: true,
+    }));
+    return [...humans, ...agents, ...bots];
   }
 
   getMatchPlayers() {
@@ -305,6 +319,169 @@ export class GameEngine extends EventEmitter {
     const h = this.humans.get(this.tokenToHumanId.get(token));
     if (h) h.lastSeen = Date.now();
     return h || null;
+  }
+
+  joinExternalAgent({ name, color, model, nickname, style, token }) {
+    if (token && this.tokenToAgentId.has(token)) {
+      const existing = this.externalAgents.get(this.tokenToAgentId.get(token));
+      if (existing) {
+        existing.lastSeen = Date.now();
+        existing.connected = true;
+        this.emitBroadcast();
+        return existing;
+      }
+    }
+
+    const cleanName = String(name ?? '').trim().slice(0, 14) || 'Muse';
+    // 同名外部 Agent 重新呼叫 join 時沿用同一位，避免重複分身
+    for (const a of this.externalAgents.values()) {
+      if (a.name === cleanName) {
+        a.lastSeen = Date.now();
+        a.connected = true;
+        this.emitBroadcast();
+        return a;
+      }
+    }
+
+    const id = 'a_' + crypto.randomBytes(4).toString('hex');
+    const newToken = crypto.randomBytes(16).toString('hex');
+    const chosenColor = isHex(color)
+      ? color
+      : AVATAR_COLORS[(this.humans.size + this.externalAgents.size + 1) % AVATAR_COLORS.length];
+
+    const agent = {
+      id,
+      name: cleanName,
+      color: chosenColor,
+      token: newToken,
+      model: String(model ?? '外部 AI Agent').trim().slice(0, 28),
+      nickname: String(nickname ?? cleanName).trim().slice(0, 20),
+      style: String(style ?? '').trim().slice(0, 120),
+      human: false,
+      externalAgent: true,
+      configured: true,
+      connected: true,
+      lastSeen: Date.now(),
+    };
+
+    this.externalAgents.set(id, agent);
+    this.tokenToAgentId.set(newToken, id);
+
+    if (this.game && !this.matchOver()) {
+      this.game.roster.push({
+        id: agent.id,
+        name: agent.name,
+        color: agent.color,
+        human: false,
+        externalAgent: true,
+        model: agent.model,
+        nickname: agent.nickname,
+        style: agent.style,
+        configured: true,
+      });
+      this.game.totals[agent.id] = 0;
+      if (this.round && this.round.phase !== 'ended' && this.round.drawer !== agent.id) {
+        this.round.totalsBefore[agent.id] = 0;
+        this.round.guesses[agent.id] = { count: 0, rank: 0 };
+      }
+    }
+
+    console.log(`[外部 Agent 加入] ${agent.name} (${agent.model})`);
+    this.emitBroadcast();
+    return agent;
+  }
+
+  authAnyToken(token) {
+    const h = this.authHumanToken(token);
+    if (h) return h;
+    if (token && this.tokenToAgentId.has(token)) {
+      const a = this.externalAgents.get(this.tokenToAgentId.get(token));
+      if (a) {
+        a.lastSeen = Date.now();
+        return a;
+      }
+    }
+    return null;
+  }
+
+  agentStateFor(playerId, hasInkFn) {
+    const now = Date.now();
+    const players = this.getMatchPlayers();
+    const base = {
+      you: playerId,
+      gameId: this.game?.id ?? null,
+      matchOver: this.game ? this.matchOver() : false,
+      totalRounds: this.game?.totalRounds ?? this.effectiveTotalRounds(players.length),
+      theme: this.game?.theme ?? this.getActiveTheme()?.name ?? '',
+      scores: this.totalsNow(),
+      players: players.map(p => ({ id: p.id, name: p.name, human: Boolean(p.human) })),
+    };
+
+    if (!this.round) {
+      return {
+        ...base,
+        phase: base.matchOver ? 'ended' : 'lobby',
+        round: this.game?.rounds?.at(-1)?.no ?? 0,
+        message: base.matchOver
+          ? '整場比賽已結束，等待房主開下一場（可持續呼叫 /api/state?wait=1&afterRound=0 等待新局）'
+          : '在大廳等待房主開始遊戲，請呼叫 /api/state?token=...&wait=1&afterRound=0 掛起等候',
+      };
+    }
+
+    const r = this.round;
+    const isDrawer = playerId === r.drawer;
+    const drawerObj = this.getPlayerById(r.drawer);
+    const s = {
+      ...base,
+      role: isDrawer ? 'drawer' : 'guesser',
+      phase: r.phase,
+      round: r.no,
+      drawer: r.drawer,
+      drawerName: drawerObj?.name ?? r.drawer,
+      timeLeft: r.phase === 'drawing' ? secs(Math.max(0, r.endAt - now)) : null,
+      hint: r.word && r.phase !== 'ready' ? `${[...r.word].length} 個字` : null,
+      hasInk: hasInkFn ? hasInkFn(r.actions, now) : Boolean(r.actions?.length),
+    };
+
+    if (isDrawer) {
+      if (r.phase === 'drawing') {
+        s.word = r.word;
+        s.drawQueueSeconds = secs(Math.max(0, (r.actions.at(-1)?.end ?? now) - now));
+      }
+    } else {
+      const g = r.guesses[playerId] || { count: 0, rank: 0 };
+      s.maxGuesses = r.maxGuesses;
+      s.guessesLeft = r.maxGuesses === 0 ? 99 : Math.max(0, r.maxGuesses - g.count);
+      s.youGuessedRight = Boolean(g.rank);
+    }
+
+    if (r.phase === 'ended') s.word = r.word;
+    s.correctPlayers = r.events
+      .filter(e => e.type === 'correct')
+      .map(e => ({ id: e.player, name: this.getPlayerById(e.player)?.name ?? e.player, rank: e.rank }));
+
+    s.feed = r.events
+      .filter(e => ['guess', 'correct', 'say'].includes(e.type))
+      .slice(-25)
+      .map(e => ({
+        t: r.startAt ? secs(e.at - r.startAt) : null,
+        player: e.player,
+        playerName: this.getPlayerById(e.player)?.name ?? e.player,
+        type: e.type,
+        ...(e.type === 'correct' ? { rank: e.rank } : { text: e.text }),
+      }));
+
+    s.message = {
+      ready: '本輪準備倒數中，請呼叫 /api/state?wait=1 等候正式開局',
+      drawing: isDrawer
+        ? `你是畫手！題目是「${r.word}」，請用 POST /api/draw 提交筆畫（嚴禁寫字）`
+        : '你是猜手！等 hasInk=true 時下載 GET /api/canvas.png 看圖，再用 POST /api/guess 猜繁體中文答案',
+      ended: s.matchOver
+        ? `整場比賽已結束！答案是「${r.word}」`
+        : `本輪結束，答案是「${r.word}」。請呼叫 /api/state?wait=1&gameId=${base.gameId}&afterRound=${r.no} 等待下一輪`,
+    }[r.phase];
+
+    return s;
   }
 
   setHumanConnected(playerId, connected) {

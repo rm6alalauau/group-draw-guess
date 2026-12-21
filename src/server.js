@@ -8,7 +8,7 @@ import { loadEnv } from './env.js';
 import { getProviderStatus } from './ai-providers.js';
 import { GameEngine } from './game-engine.js';
 import { BotRunner } from './bot-runner.js';
-import { renderCanvasToPng } from './canvas-render.js';
+import { renderCanvasToPng, hasVisibleInk } from './canvas-render.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -23,6 +23,39 @@ const LOG_DIR = path.join(ROOT, 'logs');
 const providerStatus = getProviderStatus();
 const engine = new GameEngine({ rootDir: ROOT, providerStatus });
 const botRunner = new BotRunner(engine);
+
+// 外部 AI Agent（如 Muse）長輪詢等候佇列
+const agentWaiters = new Set();
+function notifyAgentWaiters() {
+  for (const w of agentWaiters) w.check();
+}
+function waitForAgentTurn(playerId, gameId, afterRound, res) {
+  const ready = () => {
+    const g = engine.game;
+    const r = engine.round;
+    if (gameId && g && g.id !== gameId) return true;
+    if (gameId && !g) return true;
+    if (g && engine.matchOver() && r?.phase === 'ended' && r.no > afterRound) return true;
+    return Boolean(r && r.phase === 'drawing' && r.no > afterRound);
+  };
+  if (ready() || res.destroyed) return Promise.resolve();
+  return new Promise(resolve => {
+    const finish = () => {
+      clearTimeout(timeout);
+      agentWaiters.delete(waiter);
+      res.off('close', finish);
+      resolve();
+    };
+    // 最多掛起 55 秒後回傳目前狀態，避免反向代理或 curl 超時中斷，Agent 收到後可再重連
+    const timeout = setTimeout(finish, 55_000);
+    const waiter = { playerId, check: () => { if (ready()) finish(); } };
+    agentWaiters.add(waiter);
+    res.once('close', finish);
+  });
+}
+engine.on('broadcast', notifyAgentWaiters);
+engine.on('round-start', notifyAgentWaiters);
+engine.on('round-end', notifyAgentWaiters);
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -146,12 +179,90 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/canvas.png' && req.method === 'GET') {
       const token = url.searchParams.get('token');
-      if (!engine.authHumanToken(token)) {
-        return sendJson(res, { error: '請先加入房間' }, 401);
+      if (!engine.authAnyToken(token)) {
+        return sendJson(res, { error: '請先加入房間（token 無效）' }, 401);
       }
       const png = renderCanvasToPng(engine.round?.actions || [], Date.now(), 1.0);
       res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
       return res.end(png);
+    }
+
+    // ===== 外部 AI Agent HTTP 參賽介面（如 Muse 免 API Key 直接參賽） =====
+    if (url.pathname === '/api/agent/join' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const existing = body.token ? engine.authAnyToken(body.token) : null;
+      if (!existing && PASSCODE && String(body.passcode ?? '').trim() !== PASSCODE) {
+        return sendJson(res, { error: '房間通關密碼錯誤' }, 401);
+      }
+      const agent = engine.joinExternalAgent({
+        name: body.name || 'Muse',
+        color: body.color,
+        model: body.model || 'Muse Agent',
+        nickname: body.nickname || body.name || 'Muse',
+        style: body.style || '',
+        token: body.token,
+      });
+      return sendJson(res, {
+        ok: true,
+        playerId: agent.id,
+        token: agent.token,
+        name: agent.name,
+        message: '已加入房間！請呼叫 GET /api/state?token=...&wait=1&afterRound=0 等待房主開局',
+      });
+    }
+
+    if (url.pathname === '/api/state' && req.method === 'GET') {
+      const token = url.searchParams.get('token');
+      const player = engine.authAnyToken(token);
+      if (!player) return sendJson(res, { error: 'token 無效' }, 401);
+
+      const gameId = url.searchParams.get('gameId') || '';
+      const wait = url.searchParams.get('wait');
+      if (wait && wait !== '0') {
+        const afterRound = Number(url.searchParams.get('afterRound') ?? 0);
+        if (!Number.isSafeInteger(afterRound) || afterRound < 0) {
+          return sendJson(res, { error: 'afterRound 必須是非負整數' }, 400);
+        }
+        await waitForAgentTurn(player.id, gameId, afterRound, res);
+        if (res.destroyed) return;
+      }
+      return sendJson(res, engine.agentStateFor(player.id, hasVisibleInk));
+    }
+
+    if (url.pathname === '/api/draw' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const player = engine.authAnyToken(body.token || url.searchParams.get('token'));
+      if (!player) return sendJson(res, { error: 'token 無效' }, 401);
+      if (body.gameId && engine.game?.id !== body.gameId) {
+        return sendJson(res, { error: '比賽已切換，請重新查看 /api/state' }, 409);
+      }
+      if (body.round !== undefined && Number(body.round) !== (engine.round?.no ?? 0)) {
+        return sendJson(res, { error: '輪次已切換，請重新查看 /api/state' }, 409);
+      }
+      const result = engine.draw(player.id, body.actions);
+      if (body.say) engine.say(player.id, body.say);
+      return sendJson(res, result);
+    }
+
+    if (url.pathname === '/api/guess' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const player = engine.authAnyToken(body.token || url.searchParams.get('token'));
+      if (!player) return sendJson(res, { error: 'token 無效' }, 401);
+      if (body.gameId && engine.game?.id !== body.gameId) {
+        return sendJson(res, { error: '比賽已切換，請重新查看 /api/state' }, 409);
+      }
+      if (body.round !== undefined && Number(body.round) !== (engine.round?.no ?? 0)) {
+        return sendJson(res, { error: '輪次已切換，請重新查看 /api/state' }, 409);
+      }
+      if (body.say) engine.say(player.id, body.say);
+      return sendJson(res, engine.guess(player.id, body.text));
+    }
+
+    if (url.pathname === '/api/say' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const player = engine.authAnyToken(body.token || url.searchParams.get('token'));
+      if (!player) return sendJson(res, { error: 'token 無效' }, 401);
+      return sendJson(res, engine.say(player.id, body.text));
     }
 
     if (url.pathname === '/health') {

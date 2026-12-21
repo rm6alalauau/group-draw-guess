@@ -301,7 +301,8 @@ function playersHtml(r, ph, evs, total, delta) {
         status = `<span class="tag off">剩 ${Math.max(0, limit - misses)} 次</span>`;
       }
     } else if (!p.human) {
-      status = `<span class="tag off">${p.provider === 'gemini' ? 'Gemini AI' : 'OpenAI'}</span>`;
+      const badge = p.externalAgent ? '外部 AI' : p.provider === 'gemini' ? 'Gemini AI' : 'OpenAI';
+      status = `<span class="tag off">${badge}</span>`;
     }
 
     const crown = max > 0 && total[p.id] === max ? `<span class="crown">${icon('crown')}</span>` : '';
@@ -377,7 +378,8 @@ function buildLobbyOverlayHtml() {
   if (!st) return '<div class="card"><h2>載入房間中…</h2></div>';
 
   const onlineHumans = S.players.filter(p => p.human && p.connected !== false).length;
-  const activeBots = S.bots.filter(b => b.enabled && b.configured).length;
+  const externalAgents = S.players.filter(p => p.externalAgent);
+  const activeBots = S.bots.filter(b => b.enabled && b.configured).length + externalAgents.length;
   const totalReady = onlineHumans + activeBots;
 
   const themeOptions = S.themes.map(t =>
@@ -403,7 +405,10 @@ function buildLobbyOverlayHtml() {
 
   if (!S.isHost) {
     const chosenName = st.themeId === 'custom' ? st.customThemeName : (currentThemeObj?.name || st.themeId);
-    const botNames = S.bots.filter(b => b.enabled && b.configured).map(b => b.name).join('、') || '無（純真人）';
+    const botNames = [
+      ...externalAgents.map(a => a.name),
+      ...S.bots.filter(b => b.enabled && b.configured).map(b => b.name),
+    ].join('、') || '無（純真人）';
     return `<div class="card lobby-card">
       <div class="lobby-head">
         <h2>大廳等待開局</h2>
@@ -683,6 +688,7 @@ function updateUI() {
       settings: S.settings,
       bots: S.bots.map(b => [b.id, b.enabled, b.configured]),
       humans: S.players.filter(p => p.human).map(p => [p.id, p.connected]),
+      agents: S.players.filter(p => p.externalAgent).map(p => p.id),
     });
     if (sig !== S.lobbyRenderSig) {
       S.lobbyRenderSig = sig;
