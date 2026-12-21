@@ -60,13 +60,14 @@ export function parseCustomWordsText(rawText) {
 }
 
 export class GameEngine extends EventEmitter {
-  constructor({ rootDir, providerStatus }) {
+  constructor({ rootDir, providerStatus, adminPasscode = '' }) {
     super();
     this.rootDir = rootDir;
     this.wordsDir = path.join(rootDir, 'words');
     this.logDir = path.join(rootDir, 'logs');
     this.personasFile = path.join(rootDir, 'personas.json');
     this.providerStatus = providerStatus; // { gemini: bool, openai: bool }
+    this.adminPasscode = String(adminPasscode || '').trim();
     fs.mkdirSync(this.logDir, { recursive: true });
 
     this.themes = this.loadThemes();
@@ -97,6 +98,7 @@ export class GameEngine extends EventEmitter {
     this.round = null;
     this.auto = null; // { action: 'next' | 'start' | 'auto-choose', at }
     this.autoPaused = false;
+    this.aiHalted = false; // 管理員緊急煞車：true 時完全停止所有 API AI 呼叫
     this.liveStroke = null; // 當輪真人正在畫但尚未放開的即時筆畫預覽
     this.historyGames = this.scanRecentReplays();
   }
@@ -273,6 +275,7 @@ export class GameEngine extends EventEmitter {
       connected: true,
       lastSeen: Date.now(),
       isHost: this.humans.size === 0,
+      isAdmin: false,
       human: true,
     };
 
@@ -480,6 +483,16 @@ export class GameEngine extends EventEmitter {
     h.connected = connected;
     h.lastSeen = Date.now();
     this.ensureHost();
+
+    // 防燒額度保護：若所有真人都離線，自動暫停自動流程並中止正在跑的 API AI
+    const onlineHumans = [...this.humans.values()].filter(x => x.connected).length;
+    if (onlineHumans === 0 && (this.game || this.round)) {
+      this.autoPaused = true;
+      this.auto = null;
+      this.emit('stop-bots');
+      console.log('[防燒額度保護] 房內目前無在線真人，已自動暫停流程並停止 AI 呼叫');
+    }
+
     this.emitBroadcast();
   }
 
@@ -489,6 +502,14 @@ export class GameEngine extends EventEmitter {
     this.tokenToHumanId.delete(h.token);
     this.humans.delete(playerId);
     this.ensureHost();
+
+    const onlineHumans = [...this.humans.values()].filter(x => x.connected).length;
+    if (onlineHumans === 0 && (this.game || this.round)) {
+      this.autoPaused = true;
+      this.auto = null;
+      this.emit('stop-bots');
+    }
+
     this.emitBroadcast();
   }
 
@@ -519,7 +540,74 @@ export class GameEngine extends EventEmitter {
 
   assertHost(playerId) {
     const h = this.humans.get(playerId);
-    if (!h || !h.isHost) fail('只有房主可以執行這個操作', 403);
+    if (!h || (!h.isHost && !h.isAdmin)) fail('只有房主或管理員可以執行這個操作', 403);
+  }
+
+  assertAdmin(playerId) {
+    const h = this.humans.get(playerId);
+    if (!h) fail('請先加入房間', 401);
+    if (this.adminPasscode) {
+      if (!h.isAdmin) fail('需要輸入管理員密碼解鎖才能執行此操作', 403);
+    } else if (!h.isHost && !h.isAdmin) {
+      fail('只有房主可以執行此操作（建議於 .env 設定 ADMIN_PASSCODE 啟用獨立管理員密碼）', 403);
+    }
+  }
+
+  authenticateAdmin(playerId, passcode) {
+    const h = this.humans.get(playerId);
+    if (!h) fail('請先加入房間', 401);
+    if (!this.adminPasscode) fail('伺服器尚未在 .env 設定 ADMIN_PASSCODE', 400);
+    if (String(passcode ?? '').trim() !== this.adminPasscode) {
+      fail('管理員密碼錯誤', 401);
+    }
+    h.isAdmin = true;
+    this.emitBroadcast();
+    return { ok: true, isAdmin: true };
+  }
+
+  adminClaimHost(actorId) {
+    this.assertAdmin(actorId);
+    const target = this.humans.get(actorId);
+    if (!target) fail('找不到玩家');
+    for (const h of this.humans.values()) h.isHost = (h.id === actorId);
+    this.emitBroadcast();
+  }
+
+  adminSetAiHalted(actorId, halted) {
+    this.assertAdmin(actorId);
+    this.aiHalted = Boolean(halted);
+    if (this.aiHalted) {
+      this.autoPaused = true;
+      this.auto = null;
+      this.emit('stop-bots');
+      console.log('[管理員] 已啟動 AI 緊急煞車並暫停自動流程');
+    } else {
+      console.log('[管理員] 已解除 AI 煞車');
+    }
+    this.emitBroadcast();
+  }
+
+  adminClearBots(actorId) {
+    this.assertAdmin(actorId);
+    this.emit('stop-bots');
+    this.selectedBots = [];
+    this.emitBroadcast();
+  }
+
+  adminResetLobby(actorId) {
+    this.assertAdmin(actorId);
+    this.emit('stop-bots');
+    if (this.round?.phase === 'drawing') {
+      this.endRoundInternal('host', false);
+    }
+    this.game = null;
+    this.round = null;
+    this.auto = null;
+    this.autoPaused = false;
+    this.liveStroke = null;
+    this.historyGames = this.scanRecentReplays();
+    console.log('[管理員] 已強制停止 AI 並重置回大廳');
+    this.emitBroadcast();
   }
 
   addBot(actorId, { provider, model }) {
@@ -708,12 +796,14 @@ export class GameEngine extends EventEmitter {
 
   returnToLobby(actorId) {
     this.assertHost(actorId);
+    this.emit('stop-bots');
     if (this.round?.phase === 'drawing') {
       this.endRoundInternal('host', false);
     }
     this.game = null;
     this.round = null;
     this.auto = null;
+    this.autoPaused = false;
     this.liveStroke = null;
     this.historyGames = this.scanRecentReplays();
     this.emitBroadcast();
@@ -1159,6 +1249,9 @@ export class GameEngine extends EventEmitter {
       serverNow: Date.now(),
       you: viewerId || null,
       isHost: Boolean(me?.isHost),
+      isAdmin: Boolean(me?.isAdmin),
+      adminPasswordEnabled: Boolean(this.adminPasscode),
+      aiHalted: this.aiHalted,
       phase: this.round ? this.round.phase : 'lobby',
       config: {
         width: CANVAS_W,

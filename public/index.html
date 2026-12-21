@@ -159,6 +159,25 @@
         </div>
       </section>
 
+      <section id="admin-section" class="drawer-section">
+        <h3>管理員主控台（防 AI 失控／燒額度）</h3>
+        <form id="admin-auth-form" class="host-row hidden" autocomplete="off">
+          <input id="admin-passcode-input" type="password" placeholder="輸入管理員密碼解鎖">
+          <button type="submit" class="btn small primary">解鎖</button>
+        </form>
+        <div id="admin-note" class="muted hidden"></div>
+        <div id="admin-controls" class="hidden">
+          <div id="ai-halt-banner" class="form-error hidden" style="margin-bottom:8px">AI 緊急煞車已啟動：目前不會呼叫任何 API</div>
+          <div class="btn-grid">
+            <button type="button" class="btn danger" id="btn-halt-ai">緊急停止所有 AI</button>
+            <button type="button" class="btn" data-admin="admin_reset_lobby">強制重置大廳</button>
+            <button type="button" class="btn" data-admin="admin_claim_host">接管房主權限</button>
+            <button type="button" class="btn" data-admin="admin_clear_bots">清空所有模型</button>
+          </div>
+          <button type="button" class="btn danger full" style="margin-top:8px" data-admin="admin_shutdown">安全關閉伺服器（停止運作）</button>
+        </div>
+      </section>
+
       <section class="drawer-section">
         <h3>本場與歷史回放</h3>
         <div id="replay-list" class="replay-list">

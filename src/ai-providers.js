@@ -18,8 +18,8 @@ function getGeminiClient() {
   return geminiClient;
 }
 
-// ===== 動態查詢各廠商 API 可調用模型清單（不寫死模型） =====
-const EXCLUDE_GEMINI_RE = /(embedding|aqa|imagen|veo|lyria|tts|transcribe|decision|robotics|native-audio|live|image|learnlm|nano-banana|genie|omni)/i;
+// ===== 動態查詢各廠商 API 可調用模型清單（排除停用舊版與非繪畫／非對話專用模型） =====
+const EXCLUDE_GEMINI_RE = /(embedding|aqa|imagen|veo|lyria|tts|transcribe|decision|robotics|native-audio|live|image|learnlm|nano-banana|genie|omni|gemini-1\.|gemini-2\.0|gemini-2\.5|gemini-4-argon|gemini-pro-vision|-exp$)/i;
 const EXCLUDE_OPENAI_RE = /(embedding|tts|whisper|dall-e|moderation|audio|realtime|transcribe|sora|babbage|davinci|image|search|codex|instruct)/i;
 
 const modelCache = {
@@ -45,7 +45,6 @@ export async function listGeminiModels(force = false) {
       const id = rawName.replace(/^models\//, '');
       if (!id) continue;
       if (EXCLUDE_GEMINI_RE.test(id)) continue;
-      // 保留對話／多模態生成模型
       const actions = m?.supportedActions || m?.supportedGenerationMethods || [];
       if (Array.isArray(actions) && actions.length > 0) {
         const canGen = actions.some(a => /generateContent|createInteraction|interactions/i.test(String(a)));
@@ -56,8 +55,16 @@ export async function listGeminiModels(force = false) {
         label: m?.displayName && m.displayName !== id ? `${id} (${m.displayName})` : id,
       });
     }
-    // 優先把較新的 gemini 模型排前面
-    list.sort((a, b) => b.id.localeCompare(a.id, undefined, { numeric: true }));
+    // 優先把 gemini-4 / gemini-3 系列排在最前面
+    const rank = id => {
+      if (/^gemini-4-hydrogen/i.test(id)) return 100;
+      if (/^gemini-4-neon/i.test(id)) return 95;
+      if (/^gemini-4-/i.test(id)) return 90;
+      if (/^gemini-3\./i.test(id)) return 80;
+      if (/^gemini-/i.test(id)) return 70;
+      return 50;
+    };
+    list.sort((a, b) => (rank(b.id) - rank(a.id)) || b.id.localeCompare(a.id, undefined, { numeric: true }));
     modelCache.gemini = { at: Date.now(), models: list, error: null };
     return { configured: true, models: list, error: null };
   } catch (err) {
@@ -92,7 +99,6 @@ export async function listOpenAIModels(force = false) {
       const id = String(m?.id || '').trim();
       if (!id) continue;
       if (EXCLUDE_OPENAI_RE.test(id)) continue;
-      // 針對官方 OpenAI 過濾出主要對話與視覺模型；若是自架相容端點則放行所有非排除模型
       const isOfficial = /api\.openai\.com/i.test(baseUrl);
       if (isOfficial && !/^(gpt-|o1|o3|o4|chatgpt-)/i.test(id)) continue;
       list.push({ id, label: id, created: Number(m?.created) || 0 });
@@ -132,7 +138,25 @@ function extractJsonObject(rawText) {
   }
 }
 
-async function callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, maxTokens = 4096 }) {
+function extractGeminiOutputText(response) {
+  if (response?.output_text && String(response.output_text).trim()) {
+    return response.output_text;
+  }
+  // 備援：從 steps / outputs 提取文字內容
+  const parts = [];
+  for (const step of response?.steps ?? []) {
+    if (step?.type !== 'model_output') continue;
+    for (const item of step?.content ?? []) {
+      if (item?.type === 'text' && item.text) parts.push(item.text);
+    }
+  }
+  for (const out of response?.outputs ?? []) {
+    if (out?.type === 'text' && out.text) parts.push(out.text);
+  }
+  return parts.join('');
+}
+
+async function callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, maxTokens = 8192 }) {
   const ai = getGeminiClient();
   const input = pngBuffer
     ? [
@@ -145,7 +169,10 @@ async function callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, 
       ]
     : userPrompt;
 
-  const response = await ai.interactions.create({
+  // Gemini 4 / 3.x 等思考模型必須限制 thinking_level='low' 並給足 max_output_tokens，
+  // 否則思考 token 會耗盡 max_output_tokens 導致 output_text 為空或超時！
+  const useThinking = /^gemini-/i.test(model);
+  const baseReq = {
     model,
     system_instruction: systemPrompt,
     input,
@@ -156,11 +183,28 @@ async function callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, 
       ...(schema ? { schema } : {}),
     },
     generation_config: {
-      max_output_tokens: maxTokens,
+      ...(useThinking ? { thinking_level: 'low' } : {}),
+      max_output_tokens: Math.max(2048, maxTokens),
     },
-  });
+  };
 
-  return extractJsonObject(response.output_text);
+  let response;
+  try {
+    response = await ai.interactions.create(baseReq);
+  } catch (err) {
+    // 若特定模型不支援 thinking_level，自動移除該欄位重試一次
+    if (useThinking && /thinking/i.test(String(err?.message || ''))) {
+      const retryReq = {
+        ...baseReq,
+        generation_config: { max_output_tokens: Math.max(2048, maxTokens) },
+      };
+      response = await ai.interactions.create(retryReq);
+    } else {
+      throw err;
+    }
+  }
+
+  return extractJsonObject(extractGeminiOutputText(response));
 }
 
 async function callOpenAI({ model, systemPrompt, userPrompt, pngBuffer, maxTokens = 4096, signal }) {

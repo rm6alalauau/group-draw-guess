@@ -17,11 +17,12 @@ loadEnv(ROOT);
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 const PASSCODE = (process.env.ROOM_PASSCODE || '').trim();
+const ADMIN_PASSCODE = (process.env.ADMIN_PASSCODE || '').trim();
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const LOG_DIR = path.join(ROOT, 'logs');
 
 const providerStatus = getProviderStatus();
-const engine = new GameEngine({ rootDir: ROOT, providerStatus });
+const engine = new GameEngine({ rootDir: ROOT, providerStatus, adminPasscode: ADMIN_PASSCODE });
 const botRunner = new BotRunner(engine);
 
 // 外部 AI Agent（如 Muse）長輪詢等候佇列
@@ -145,6 +146,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/bootstrap' && req.method === 'GET') {
       return sendJson(res, {
         passcodeRequired: Boolean(PASSCODE),
+        adminPasswordEnabled: Boolean(ADMIN_PASSCODE),
         providers: providerStatus,
         themes: [...engine.themes.values()].map(t => ({
           id: t.id,
@@ -153,6 +155,14 @@ const server = http.createServer(async (req, res) => {
           count: t.words.length,
         })),
       });
+    }
+
+    if (url.pathname === '/api/admin/auth' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const human = engine.authHumanToken(body.token);
+      if (!human) return sendJson(res, { error: '請先加入房間' }, 401);
+      const resAuth = engine.authenticateAdmin(human.id, body.passcode);
+      return sendJson(res, resAuth);
     }
 
     if (url.pathname === '/api/models' && req.method === 'GET') {
@@ -369,11 +379,44 @@ wss.on('connection', (ws, req) => {
         case 'update_settings':
           engine.updateSettings(playerId, msg.settings || {});
           break;
-        case 'add_bot':
-          engine.addBot(playerId, { provider: msg.provider, model: msg.model });
+        case 'add_bot': {
+          const added = engine.addBot(playerId, { provider: msg.provider, model: msg.model });
+          sendWs(ws, { type: 'toast', level: 'ok', message: `已加入 AI 模型：${added.name}` });
           break;
+        }
         case 'remove_bot':
           engine.removeBot(playerId, msg.botId);
+          sendWs(ws, { type: 'toast', level: '', message: '已移除該 AI 模型' });
+          break;
+        case 'admin_claim_host':
+          engine.adminClaimHost(playerId);
+          sendWs(ws, { type: 'toast', level: 'ok', message: '已接管房主權限' });
+          break;
+        case 'admin_halt_ai':
+          engine.adminSetAiHalted(playerId, Boolean(msg.halted));
+          sendWs(ws, { type: 'toast', level: msg.halted ? 'err' : 'ok', message: msg.halted ? '已緊急停止所有 AI 並暫停自動流程' : '已解除 AI 煞車' });
+          break;
+        case 'admin_clear_bots':
+          engine.adminClearBots(playerId);
+          sendWs(ws, { type: 'toast', level: 'ok', message: '已移除所有 API AI 模型' });
+          break;
+        case 'admin_reset_lobby':
+          engine.adminResetLobby(playerId);
+          sendWs(ws, { type: 'toast', level: 'ok', message: '已強制結束並重置大廳' });
+          break;
+        case 'admin_shutdown':
+          engine.assertAdmin(playerId);
+          botRunner.stopAll();
+          for (const set of socketsByPlayer.values()) {
+            for (const client of set) {
+              sendWs(client, { type: 'toast', level: 'err', message: '管理員已關閉伺服器' });
+            }
+          }
+          console.log('[管理員] 收到安全關閉伺服器指令，正在結束程式…');
+          setTimeout(() => {
+            server.close(() => process.exit(0));
+            process.exit(0);
+          }, 300);
           break;
         case 'start_match':
           engine.startMatch(playerId);
@@ -464,7 +507,7 @@ server.listen(PORT, HOST, () => {
   console.log(`   網址：http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   console.log(`   已載入題庫：${[...engine.themes.values()].map(t => `${t.name}(${t.words.length})`).join('、')}`);
   console.log(`   AI 狀態：Gemini=${providerStatus.gemini ? '已就緒' : '未設定 Key'} ｜ OpenAI=${providerStatus.openai ? '已就緒' : '未設定 Key'}`);
-  console.log(`   房間密碼：${PASSCODE ? '已啟用' : '未設定（公開進入）'}\n`);
+  console.log(`   房間密碼：${PASSCODE ? '已啟用' : '未設定（公開進入）'} ｜ 管理員密碼：${ADMIN_PASSCODE ? '已啟用' : '未設定'}\n`);
 });
 
 process.on('SIGINT', () => {

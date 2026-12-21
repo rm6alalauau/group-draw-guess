@@ -55,6 +55,9 @@ const S = {
   token: sessionStorage.getItem('draw_token') || '',
   you: null,
   isHost: false,
+  isAdmin: false,
+  adminPasswordEnabled: false,
+  aiHalted: false,
   ws: null,
   connected: false,
   offset: 0,
@@ -527,7 +530,8 @@ function buildLobbyOverlayHtml() {
     ? '每行輸入一題，可選用冒號加同義詞，例如：珍珠奶茶:珍奶,波霸奶茶'
     : (currentThemeObj?.description || '');
 
-  if (!S.isHost) {
+  const canControl = S.isHost || S.isAdmin;
+  if (!canControl) {
     const chosenName = st.themeId === 'custom' ? st.customThemeName : (currentThemeObj?.name || st.themeId);
     const botNames = [
       ...externalAgents.map(a => a.name),
@@ -559,12 +563,16 @@ function buildLobbyOverlayHtml() {
     : '<span class="muted">尚未加入 API 模型（若已有外部 Agent 或兩位以上真人即可直接開局）</span>';
 
   const hasAnyProvider = Boolean(S.providers?.gemini || S.providers?.openai);
+  const haltWarn = S.aiHalted
+    ? '<div class="form-error">目前管理員已開啟「AI 緊急煞車」，開局後 API AI 將暫停運作；可於右上房間面板解除。</div>'
+    : '';
 
   return `<div class="card lobby-card">
     <div class="lobby-head">
-      <h2>房主開局設定</h2>
+      <h2>${S.isAdmin && !S.isHost ? '管理員開局設定' : '房主開局設定'}</h2>
       <span class="chip">真人 ${onlineHumans} ＋ AI ${activeBots} ＝ ${totalReady} 人</span>
     </div>
+    ${haltWarn}
 
     <div class="lobby-block">
       <label class="lbl">選擇題庫主題（參考 Gartic.io 分類，純繁體中文）</label>
@@ -663,7 +671,7 @@ function overlayHtml(r, ph, total, delta) {
       finalHtml = '<div class="ranking">' + sorted.map((p, i) =>
         `<div class="rank"><span class="no">${i + 1}</span>${ava(p)}<span>${esc(p.name)}</span><b>${total[p.id] || 0} 分</b></div>`
       ).join('') + '</div>';
-      if (S.isHost) {
+      if (S.isHost || S.isAdmin) {
         finalHtml += '<div style="display:flex;gap:8px;margin-top:6px"><button type="button" class="btn primary" data-host="return_lobby">回到大廳開新局</button></div>';
       }
     }
@@ -753,8 +761,9 @@ function updateChatInput() {
 
 function updateDrawerPanel() {
   if (REPLAY_URL) return;
-  $('#host-controls').classList.toggle('hidden', !S.isHost);
-  if (S.isHost) {
+  const canHost = S.isHost || S.isAdmin;
+  $('#host-controls').classList.toggle('hidden', !canHost);
+  if (canHost) {
     const ph = S.round?.phase;
     $('#drawer-panel [data-host="force_start"]').disabled = ph !== 'ready';
     $('#drawer-panel [data-host="end_round"]').disabled = ph !== 'drawing';
@@ -768,9 +777,32 @@ function updateDrawerPanel() {
     $('#btn-transfer').disabled = otherHumans.length === 0;
   }
 
+  // 管理員主控台顯示邏輯
+  const canAdmin = S.adminPasswordEnabled ? S.isAdmin : S.isHost;
+  $('#admin-auth-form').classList.toggle('hidden', !S.adminPasswordEnabled || S.isAdmin);
+  $('#admin-controls').classList.toggle('hidden', !canAdmin);
+  const noteEl = $('#admin-note');
+  if (!S.adminPasswordEnabled && !S.isHost) {
+    noteEl.textContent = '伺服器尚未設定 ADMIN_PASSCODE，目前僅限房主使用管理功能。';
+    noteEl.classList.remove('hidden');
+  } else if (!S.adminPasswordEnabled && S.isHost) {
+    noteEl.textContent = '提示：建議於 .env 設定 ADMIN_PASSCODE，即可隨時以管理員密碼接管控制。';
+    noteEl.classList.remove('hidden');
+  } else {
+    noteEl.classList.add('hidden');
+  }
+
+  if (canAdmin) {
+    $('#ai-halt-banner').classList.toggle('hidden', !S.aiHalted);
+    const haltBtn = $('#btn-halt-ai');
+    haltBtn.textContent = S.aiHalted ? '解除 AI 煞車' : '緊急停止所有 AI';
+    haltBtn.className = S.aiHalted ? 'btn primary' : 'btn danger';
+  }
+
   const me = S.byId[S.you];
   if (me) {
-    setEl('#me-label', `${me.name}${S.isHost ? '（房主）' : ''}`);
+    const tags = [S.isHost && '房主', S.isAdmin && '管理員'].filter(Boolean).join('・');
+    setEl('#me-label', tags ? `${me.name}（${tags}）` : me.name);
   }
 
   const groups = [];
@@ -824,12 +856,15 @@ function updateUI() {
   const overlayEl = $('#overlay');
   overlayEl.className = ph === 'drawing' ? '' : `show ${ph}`;
   if (ph === 'lobby') {
-    // 房主一進大廳且尚未載入模型清單時自動查詢一次
-    if (S.isHost && (S.providers.gemini || S.providers.openai) && !S.availableModels.gemini && !S.availableModels.openai && !S.loadingModels) {
+    // 重要：清除 #overlay 的 setEl 快取，避免返回大廳再開新局時畫面沒更新
+    delete cache['#overlay'];
+    if ((S.isHost || S.isAdmin) && (S.providers.gemini || S.providers.openai) && !S.availableModels.gemini && !S.availableModels.openai && !S.loadingModels) {
       fetchAvailableModels(false);
     }
     const sig = JSON.stringify({
       isHost: S.isHost,
+      isAdmin: S.isAdmin,
+      aiHalted: S.aiHalted,
       settings: S.settings,
       providers: S.providers,
       selectedBots: S.selectedBots.map(b => b.id),
@@ -839,8 +874,15 @@ function updateUI() {
       agents: S.players.filter(p => p.externalAgent).map(p => p.id),
     });
     if (sig !== S.lobbyRenderSig) {
+      // 重繪前先記住使用者在下拉選單選好的模型，避免點「加入」後跳回第一個
+      const prevGem = overlayEl.querySelector('[data-vendor-select="gemini"]')?.value;
+      const prevOai = overlayEl.querySelector('[data-vendor-select="openai"]')?.value;
       S.lobbyRenderSig = sig;
       overlayEl.innerHTML = buildLobbyOverlayHtml();
+      const gemSel = overlayEl.querySelector('[data-vendor-select="gemini"]');
+      const oaiSel = overlayEl.querySelector('[data-vendor-select="openai"]');
+      if (gemSel && prevGem && [...gemSel.options].some(o => o.value === prevGem)) gemSel.value = prevGem;
+      if (oaiSel && prevOai && [...oaiSel.options].some(o => o.value === prevOai)) oaiSel.value = prevOai;
     }
   } else {
     S.lobbyRenderSig = '';
@@ -1108,6 +1150,26 @@ $('#panel-toggle').addEventListener('click', () => setDrawerOpen($('#drawer-pane
 $('#panel-close').addEventListener('click', () => setDrawerOpen(false));
 $('#drawer-backdrop').addEventListener('click', () => setDrawerOpen(false));
 
+$('#admin-auth-form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const input = $('#admin-passcode-input');
+  const passcode = input.value.trim();
+  if (!passcode) return;
+  try {
+    const res = await fetch('/api/admin/auth', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ token: S.token, passcode }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '驗證失敗');
+    input.value = '';
+    toast('管理員權限已解鎖', 'ok');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+});
+
 $('#drawer-panel').addEventListener('click', e => {
   const hb = e.target.closest('[data-host]');
   if (hb) {
@@ -1115,6 +1177,21 @@ $('#drawer-panel').addEventListener('click', e => {
     if (cmd === 'return_lobby' && !confirm('確定結束目前比賽並回到大廳嗎？')) return;
     if (cmd === 'toggle_auto') sendWs({ type: 'toggle_auto', paused: !S.autoPaused });
     else sendWs({ type: cmd });
+    return;
+  }
+  if (e.target.closest('#btn-halt-ai')) {
+    sendWs({ type: 'admin_halt_ai', halted: !S.aiHalted });
+    return;
+  }
+  const ab = e.target.closest('[data-admin]');
+  if (ab) {
+    const cmd = ab.dataset.admin;
+    if (cmd === 'admin_shutdown') {
+      if (!confirm('確定要直接關閉伺服器嗎？關閉後需重新啟動主機程式才能再連線。')) return;
+    } else if (cmd === 'admin_reset_lobby') {
+      if (!confirm('確定強制中止所有 AI 並重置大廳？')) return;
+    }
+    sendWs({ type: cmd });
     return;
   }
   if (e.target.closest('#btn-transfer')) {
@@ -1183,6 +1260,9 @@ function connectWs() {
       S.offset = d.serverNow - Date.now();
       S.you = d.you;
       S.isHost = d.isHost;
+      S.isAdmin = Boolean(d.isAdmin);
+      S.adminPasswordEnabled = Boolean(d.adminPasswordEnabled);
+      S.aiHalted = Boolean(d.aiHalted);
       S.config = d.config;
       S.settings = d.settings;
       S.providers = d.providers || { gemini: false, openai: false };

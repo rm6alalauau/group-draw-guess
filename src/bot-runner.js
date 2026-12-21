@@ -59,15 +59,37 @@ const GUESS_SCHEMA = {
   required: ['action'],
 };
 
+const CSS_COLORS = {
+  white: '#ffffff', black: '#000000', red: '#ef130b', green: '#16a34a',
+  darkgreen: '#15803d', lightgreen: '#86efac', lime: '#65a30d',
+  blue: '#2563eb', skyblue: '#38bdf8', lightblue: '#7dd3fc', navy: '#1e3a8a',
+  yellow: '#facc15', gold: '#eab308', orange: '#f97316',
+  brown: '#92400e', tan: '#d2b48c', beige: '#f5f5dc',
+  pink: '#ec4899', lightpink: '#f9a8d4', purple: '#9333ea', violet: '#8b5cf6',
+  gray: '#6b7280', grey: '#6b7280', lightgray: '#d1d5db', darkgray: '#374151',
+  silver: '#c0c0c0', cyan: '#06b6d4', teal: '#0d9488', magenta: '#d946ef',
+  cream: '#fffdd0', peach: '#ffdab9',
+};
+
+function normalizeColor(raw) {
+  if (typeof raw !== 'string') return '#000000';
+  const s = raw.trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(s)) return s;
+  if (/^#[0-9a-f]{3}$/.test(s)) {
+    return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
+  }
+  const key = s.replace(/[\s_-]/g, '');
+  if (CSS_COLORS[key]) return CSS_COLORS[key];
+  return '#000000';
+}
+
 function sanitizeActions(rawActions) {
   if (!Array.isArray(rawActions)) return [];
   const valid = [];
   for (const a of rawActions.slice(0, 35)) {
     if (!a || typeof a !== 'object') continue;
     const tool = a.tool;
-    const color = typeof a.color === 'string' && /^#[0-9a-f]{6}$/i.test(a.color)
-      ? a.color.toLowerCase()
-      : '#000000';
+    const color = normalizeColor(a.color);
 
     if (tool === 'fill') {
       if (Array.isArray(a.at) && Number.isFinite(+a.at[0]) && Number.isFinite(+a.at[1])) {
@@ -126,6 +148,9 @@ export class BotRunner {
     engine.on('round-end', () => {
       this.stopAll();
     });
+    engine.on('stop-bots', () => {
+      this.stopAll();
+    });
   }
 
   stopAll() {
@@ -138,11 +163,15 @@ export class BotRunner {
 
   isStillCurrent(roundKey) {
     const r = this.engine.round;
-    return this.activeRoundKey === roundKey && r && r.phase === 'drawing';
+    return !this.engine.aiHalted && this.activeRoundKey === roundKey && r && r.phase === 'drawing';
   }
 
   startForRound(gameId, roundNo) {
     this.stopAll();
+    if (this.engine.aiHalted) {
+      console.log('[AI 引擎] 管理員已啟動緊急煞車，本輪不呼叫任何 API AI');
+      return;
+    }
     const roundKey = `${gameId}#${roundNo}`;
     this.activeRoundKey = roundKey;
     this.abortController = new AbortController();
@@ -204,7 +233,7 @@ export class BotRunner {
         systemPrompt,
         userPrompt: pass1Prompt,
         schema: DRAW_SCHEMA,
-        maxTokens: 4096,
+        maxTokens: 8192,
         signal,
       });
 
@@ -250,7 +279,7 @@ export class BotRunner {
         userPrompt: pass2Prompt,
         pngBuffer: png,
         schema: DRAW_SCHEMA,
-        maxTokens: 2500,
+        maxTokens: 6144,
         signal,
       });
 
@@ -327,7 +356,7 @@ export class BotRunner {
             userPrompt,
             pngBuffer: png,
             schema: GUESS_SCHEMA,
-            maxTokens: 512,
+            maxTokens: 2048,
             signal,
           });
 

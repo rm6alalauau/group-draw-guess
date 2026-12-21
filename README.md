@@ -9,7 +9,10 @@
 - **內建 Gemini 與 OpenAI（ChatGPT）AI 選手**：
   - 使用官方 `@google/genai`（Interactions API）與 OpenAI Chat Completions Vision API。
   - **動態查詢 API 可用模型**：不寫死模型清單，填入 API Key 後於大廳直接下拉挑選可調用模型，場上顯示名稱直接使用模型本身名稱。
-  - **依廠商區分角色人設（`personas.json`）**：沿用原專案人設風格（Gemini 貓系哈基米、OpenAI 防禦龍／做題龍，並預留 Claude 大小姐人設）。
+  - **管理員主控密碼（`ADMIN_PASSCODE`）與防燒額度保護**：
+  - 於 `.env` 設定 `ADMIN_PASSCODE` 後，即使由他人或外部 Agent 開房，管理員仍可在「房間面板 → 管理員主控台」輸入密碼解鎖，執行**緊急停止所有 AI、強制重置大廳、接管房主權限、清空模型、安全關閉伺服器**。
+  - 若所有真人離線，伺服器也會自動暫停自動流程並中止 API AI，避免空轉浪費額度。
+- **依廠商區分角色人設（`personas.json`）**：僅保留 Gemini、OpenAI（GPT娘）與預留 Claude 三家廠商人設，前台不暴露人設暱稱。
   - **同時支援外部 AI Agent（如 Muse）免 API Key 參賽**：提供 `/api/agent/join`、`/api/state?wait=1`、`/api/draw`、`/api/guess`、`/api/say`、`/api/canvas.png` 完整 HTTP 介面。
   - **伺服器端純 JS 畫布算圖**：後端直接把筆畫與幾何圖形轉成 PNG 給 AI 看圖，就算所有玩家都用手機或切換背景，AI 依然穩定看圖猜詞。
 - **Gartic.io 等級繪圖工具與零延遲本地繪圖**：
