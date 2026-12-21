@@ -1,4 +1,4 @@
-// Gemini (@google/genai Interactions API) 與 OpenAI (Chat Completions) 統一呼叫介面
+// Gemini (@google/genai Interactions API) 與 OpenAI (Chat Completions) 統一呼叫介面與動態模型查詢
 import { GoogleGenAI } from '@google/genai';
 
 export function getProviderStatus() {
@@ -16,6 +16,103 @@ function getGeminiClient() {
     geminiClient = new GoogleGenAI({ apiKey });
   }
   return geminiClient;
+}
+
+// ===== 動態查詢各廠商 API 可調用模型清單（不寫死模型） =====
+const EXCLUDE_GEMINI_RE = /(embedding|aqa|imagen|veo|lyria|tts|transcribe|decision|robotics|native-audio|live|image|learnlm|nano-banana|genie|omni)/i;
+const EXCLUDE_OPENAI_RE = /(embedding|tts|whisper|dall-e|moderation|audio|realtime|transcribe|sora|babbage|davinci|image|search|codex|instruct)/i;
+
+const modelCache = {
+  gemini: { at: 0, models: [], error: null },
+  openai: { at: 0, models: [], error: null },
+};
+const CACHE_TTL_MS = 5 * 60 * 1000;
+
+export async function listGeminiModels(force = false) {
+  if (!process.env.GEMINI_API_KEY?.trim()) {
+    return { configured: false, models: [], error: '尚未設定 GEMINI_API_KEY' };
+  }
+  const cached = modelCache.gemini;
+  if (!force && cached.models.length && Date.now() - cached.at < CACHE_TTL_MS) {
+    return { configured: true, models: cached.models, error: null };
+  }
+  try {
+    const ai = getGeminiClient();
+    const pager = await ai.models.list({ config: { pageSize: 100 } });
+    const list = [];
+    for await (const m of pager) {
+      const rawName = String(m?.name || '');
+      const id = rawName.replace(/^models\//, '');
+      if (!id) continue;
+      if (EXCLUDE_GEMINI_RE.test(id)) continue;
+      // 保留對話／多模態生成模型
+      const actions = m?.supportedActions || m?.supportedGenerationMethods || [];
+      if (Array.isArray(actions) && actions.length > 0) {
+        const canGen = actions.some(a => /generateContent|createInteraction|interactions/i.test(String(a)));
+        if (!canGen) continue;
+      }
+      list.push({
+        id,
+        label: m?.displayName && m.displayName !== id ? `${id} (${m.displayName})` : id,
+      });
+    }
+    // 優先把較新的 gemini 模型排前面
+    list.sort((a, b) => b.id.localeCompare(a.id, undefined, { numeric: true }));
+    modelCache.gemini = { at: Date.now(), models: list, error: null };
+    return { configured: true, models: list, error: null };
+  } catch (err) {
+    modelCache.gemini = { at: Date.now(), models: [], error: err.message };
+    return { configured: true, models: [], error: err.message };
+  }
+}
+
+export async function listOpenAIModels(force = false) {
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) {
+    return { configured: false, models: [], error: '尚未設定 OPENAI_API_KEY' };
+  }
+  const cached = modelCache.openai;
+  if (!force && cached.models.length && Date.now() - cached.at < CACHE_TTL_MS) {
+    return { configured: true, models: cached.models, error: null };
+  }
+  const baseUrl = (process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${baseUrl}/models`, {
+      headers: { authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 160)}`);
+    }
+    const json = await res.json();
+    const rawList = Array.isArray(json?.data) ? json.data : [];
+    const list = [];
+    for (const m of rawList) {
+      const id = String(m?.id || '').trim();
+      if (!id) continue;
+      if (EXCLUDE_OPENAI_RE.test(id)) continue;
+      // 針對官方 OpenAI 過濾出主要對話與視覺模型；若是自架相容端點則放行所有非排除模型
+      const isOfficial = /api\.openai\.com/i.test(baseUrl);
+      if (isOfficial && !/^(gpt-|o1|o3|o4|chatgpt-)/i.test(id)) continue;
+      list.push({ id, label: id, created: Number(m?.created) || 0 });
+    }
+    list.sort((a, b) => (b.created - a.created) || a.id.localeCompare(b.id));
+    const cleaned = list.map(({ id, label }) => ({ id, label }));
+    modelCache.openai = { at: Date.now(), models: cleaned, error: null };
+    return { configured: true, models: cleaned, error: null };
+  } catch (err) {
+    modelCache.openai = { at: Date.now(), models: [], error: err.message };
+    return { configured: true, models: [], error: err.message };
+  }
+}
+
+export async function listAllProviderModels(force = false) {
+  const [gemini, openai] = await Promise.all([
+    listGeminiModels(force),
+    listOpenAIModels(force),
+  ]);
+  return { gemini, openai };
 }
 
 function extractJsonObject(rawText) {

@@ -10,4 +10,4 @@ services:
     volumes:
       - ./logs:/app/logs
       - ./words:/app/words
-      - ./bots.json:/app/bots.json:ro
+      - ./personas.json:/app/personas.json:ro

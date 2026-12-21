@@ -1,11 +1,10 @@
 // 純 JavaScript 伺服器端畫布算圖與 PNG 編碼器（零原生套件依賴）
-// 讓雲端主機不依賴瀏覽器截圖，隨時都能把畫布轉成 PNG 給 Gemini / OpenAI 辨識
+// 支援 pen / eraser / fill / line / rect / rect_fill / circle / circle_fill / undo / clear
 import zlib from 'node:zlib';
 
 export const CANVAS_W = 800;
 export const CANVAS_H = 600;
 
-// 預建 CRC32 查表（PNG chunk 校驗用）
 const CRC_TABLE = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
   let c = n;
@@ -39,8 +38,8 @@ function encodePngRgb(width, height, rgba) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 2; // color type: RGB（白底無透明，檔案更小、編碼更快）
+  ihdr[8] = 8;
+  ihdr[9] = 2;
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
@@ -49,7 +48,7 @@ function encodePngRgb(width, height, rgba) {
   const raw = Buffer.alloc(stride * height);
   for (let y = 0; y < height; y++) {
     const rowOut = y * stride;
-    raw[rowOut] = 0; // filter: None
+    raw[rowOut] = 0;
     const rowIn = y * width * 4;
     for (let x = 0; x < width; x++) {
       const si = rowIn + x * 4;
@@ -105,6 +104,16 @@ function drawDisc(rgba, w, h, cx, cy, radius, r, g, b) {
   }
 }
 
+function drawSegment(rgba, w, h, ax, ay, bx, by, radius, r, g, b) {
+  const dist = Math.hypot(bx - ax, by - ay);
+  const stepSize = Math.max(0.75, radius * 0.45);
+  const steps = Math.max(1, Math.ceil(dist / stepSize));
+  for (let s = 0; s <= steps; s++) {
+    const t = s / steps;
+    drawDisc(rgba, w, h, ax + (bx - ax) * t, ay + (by - ay) * t, radius, r, g, b);
+  }
+}
+
 function drawStroke(rgba, w, h, action, scale, progress = 1) {
   const pts = action.points;
   if (!pts || !pts.length) return;
@@ -126,8 +135,6 @@ function drawStroke(rgba, w, h, action, scale, progress = 1) {
   }
 
   let remaining = total * Math.min(1, Math.max(0, progress));
-  const stepSize = Math.max(0.75, radius * 0.45);
-
   for (let i = 1; i < pts.length && remaining > 0; i++) {
     const ax = pts[i - 1][0] * scale;
     const ay = pts[i - 1][1] * scale;
@@ -145,11 +152,95 @@ function drawStroke(rgba, w, h, action, scale, progress = 1) {
       remaining -= origSeg;
     }
 
-    const segDist = Math.hypot(bx - ax, by - ay);
-    const steps = Math.max(1, Math.ceil(segDist / stepSize));
-    for (let s = 0; s <= steps; s++) {
-      const t = s / steps;
-      drawDisc(rgba, w, h, ax + (bx - ax) * t, ay + (by - ay) * t, radius, r, g, b);
+    drawSegment(rgba, w, h, ax, ay, bx, by, radius, r, g, b);
+  }
+}
+
+function drawShape(rgba, w, h, action, scale) {
+  if (!action.from || !action.to) return;
+  const [r, g, b] = parseHexColor(action.color);
+  const x1 = action.from[0] * scale;
+  const y1 = action.from[1] * scale;
+  const x2 = action.to[0] * scale;
+  const y2 = action.to[1] * scale;
+  const radius = Math.max(1, ((action.size || 6) * scale) / 2);
+
+  if (action.tool === 'line') {
+    drawSegment(rgba, w, h, x1, y1, x2, y2, radius, r, g, b);
+    return;
+  }
+
+  const minX = Math.min(x1, x2);
+  const maxX = Math.max(x1, x2);
+  const minY = Math.min(y1, y2);
+  const maxY = Math.max(y1, y2);
+
+  if (action.tool === 'rect') {
+    drawSegment(rgba, w, h, minX, minY, maxX, minY, radius, r, g, b);
+    drawSegment(rgba, w, h, maxX, minY, maxX, maxY, radius, r, g, b);
+    drawSegment(rgba, w, h, maxX, maxY, minX, maxY, radius, r, g, b);
+    drawSegment(rgba, w, h, minX, maxY, minX, minY, radius, r, g, b);
+    return;
+  }
+
+  if (action.tool === 'rect_fill') {
+    const ix0 = Math.max(0, Math.floor(minX));
+    const ix1 = Math.min(w - 1, Math.ceil(maxX));
+    const iy0 = Math.max(0, Math.floor(minY));
+    const iy1 = Math.min(h - 1, Math.ceil(maxY));
+    for (let y = iy0; y <= iy1; y++) {
+      const row = y * w;
+      for (let x = ix0; x <= ix1; x++) {
+        const idx = (row + x) * 4;
+        rgba[idx] = r;
+        rgba[idx + 1] = g;
+        rgba[idx + 2] = b;
+        rgba[idx + 3] = 255;
+      }
+    }
+    return;
+  }
+
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const rx = Math.max(0.5, (maxX - minX) / 2);
+  const ry = Math.max(0.5, (maxY - minY) / 2);
+
+  if (action.tool === 'circle_fill') {
+    const ix0 = Math.max(0, Math.floor(minX));
+    const ix1 = Math.min(w - 1, Math.ceil(maxX));
+    const iy0 = Math.max(0, Math.floor(minY));
+    const iy1 = Math.min(h - 1, Math.ceil(maxY));
+    for (let y = iy0; y <= iy1; y++) {
+      const dy = (y - cy) / ry;
+      const dy2 = dy * dy;
+      const row = y * w;
+      for (let x = ix0; x <= ix1; x++) {
+        const dx = (x - cx) / rx;
+        if (dx * dx + dy2 <= 1) {
+          const idx = (row + x) * 4;
+          rgba[idx] = r;
+          rgba[idx + 1] = g;
+          rgba[idx + 2] = b;
+          rgba[idx + 3] = 255;
+        }
+      }
+    }
+    return;
+  }
+
+  if (action.tool === 'circle') {
+    const perim = Math.PI * (3 * (rx + ry) - Math.sqrt((3 * rx + ry) * (rx + 3 * ry)));
+    const segs = Math.min(240, Math.max(36, Math.ceil(perim / Math.max(1.5, radius * 0.8))));
+    let px = cx + rx;
+    let py = cy;
+    for (let i = 1; i <= segs; i++) {
+      const ang = (i / segs) * Math.PI * 2;
+      const nx = cx + Math.cos(ang) * rx;
+      const ny = cy + Math.sin(ang) * ry;
+      drawSegment(rgba, w, h, px, py, nx, ny, radius, r, g, b);
+      px = nx;
+      py = ny;
     }
   }
 }
@@ -194,6 +285,9 @@ function floodFill(rgba, w, h, sx, sy, hex) {
   }
 }
 
+const INK_TOOLS = new Set(['pen', 'fill', 'line', 'rect', 'rect_fill', 'circle', 'circle_fill']);
+const SHAPE_TOOLS = new Set(['line', 'rect', 'rect_fill', 'circle', 'circle_fill']);
+
 export function resolveVisibleActions(actions, atTime = Date.now()) {
   const done = [];
   let partial = null;
@@ -222,9 +316,9 @@ export function hasVisibleInk(actions, atTime = Date.now()) {
   let ink = false;
   for (const a of done) {
     if (a.tool === 'clear') ink = false;
-    else if (a.tool === 'pen' || a.tool === 'fill') ink = true;
+    else if (INK_TOOLS.has(a.tool)) ink = true;
   }
-  if (partial && (partial.action.tool === 'pen' || partial.action.tool === 'fill') && partial.progress > 0.05) {
+  if (partial && INK_TOOLS.has(partial.action.tool) && partial.progress > 0.05) {
     ink = true;
   }
   return ink;
@@ -240,10 +334,15 @@ export function renderCanvasToPng(actions, atTime = Date.now(), scale = 0.5) {
   for (const a of done) {
     if (a.tool === 'clear') clearBuffer(rgba);
     else if (a.tool === 'fill') floodFill(rgba, w, h, a.at[0] * scale, a.at[1] * scale, a.color);
+    else if (SHAPE_TOOLS.has(a.tool)) drawShape(rgba, w, h, a, scale);
     else drawStroke(rgba, w, h, a, scale, 1);
   }
-  if (partial && (partial.action.tool === 'pen' || partial.action.tool === 'eraser')) {
-    drawStroke(rgba, w, h, partial.action, scale, partial.progress);
+  if (partial) {
+    if (partial.action.tool === 'pen' || partial.action.tool === 'eraser') {
+      drawStroke(rgba, w, h, partial.action, scale, partial.progress);
+    } else if (SHAPE_TOOLS.has(partial.action.tool)) {
+      drawShape(rgba, w, h, partial.action, scale);
+    }
   }
 
   return encodePngRgb(w, h, rgba);

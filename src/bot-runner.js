@@ -24,27 +24,23 @@ const sleep = (ms, signal) => new Promise((resolve, reject) => {
 const DRAW_SCHEMA = {
   type: 'object',
   properties: {
-    say: { type: 'string', description: '簡短一句符合角色人設的純繁體中文發言（不超過 20 字，不可洩題）' },
+    say: { type: 'string', description: '簡短一句符合廠商人設的純繁體中文發言（不超過 20 字，不可洩題）' },
     actions: {
       type: 'array',
-      description: '繪圖筆畫動作清單',
+      description: '繪圖動作清單（支援筆畫、填色與幾何圖形）',
       items: {
         type: 'object',
         properties: {
-          tool: { type: 'string', enum: ['pen', 'eraser', 'fill'] },
+          tool: { type: 'string', enum: ['pen', 'eraser', 'fill', 'line', 'rect', 'rect_fill', 'circle', 'circle_fill'] },
           color: { type: 'string', description: '#rrggbb 十六進位色碼' },
-          size: { type: 'integer', description: '筆刷粗細 3~28' },
+          size: { type: 'integer', description: '線條粗細 3~28' },
           points: {
             type: 'array',
-            items: {
-              type: 'array',
-              items: { type: 'number' },
-            },
+            items: { type: 'array', items: { type: 'number' } },
           },
-          at: {
-            type: 'array',
-            items: { type: 'number' },
-          },
+          at: { type: 'array', items: { type: 'number' } },
+          from: { type: 'array', items: { type: 'number' } },
+          to: { type: 'array', items: { type: 'number' } },
         },
         required: ['tool'],
       },
@@ -76,6 +72,14 @@ function sanitizeActions(rawActions) {
     if (tool === 'fill') {
       if (Array.isArray(a.at) && Number.isFinite(+a.at[0]) && Number.isFinite(+a.at[1])) {
         valid.push({ tool: 'fill', color, at: [+a.at[0], +a.at[1]] });
+      }
+    } else if (['line', 'rect', 'rect_fill', 'circle', 'circle_fill'].includes(tool)) {
+      if (
+        Array.isArray(a.from) && Number.isFinite(+a.from[0]) && Number.isFinite(+a.from[1]) &&
+        Array.isArray(a.to) && Number.isFinite(+a.to[0]) && Number.isFinite(+a.to[1])
+      ) {
+        const size = Math.min(36, Math.max(2, Math.round(Number(a.size) || 6)));
+        valid.push({ tool, color, size, from: [+a.from[0], +a.from[1]], to: [+a.to[0], +a.to[1]] });
       }
     } else if (tool === 'pen' || tool === 'eraser') {
       if (!Array.isArray(a.points) || a.points.length < 1) continue;
@@ -180,8 +184,11 @@ export class BotRunner {
       `【畫布座標】寬 ${CANVAS_W}、高 ${CANVAS_H}，左上角為 [0,0]，右下角為 [${CANVAS_W},${CANVAS_H}]。主體請畫在畫面中央（x: 160~640, y: 90~510），比例要夠大且清楚辨識。`,
       '【輸出格式】只能輸出合法 JSON 物件：{"say":"簡短開場白","actions":[...]}。',
       '每個 action 可以是：',
-      '- {"tool":"pen","color":"#000000","size":8,"points":[[x1,y1],[x2,y2],...]}（用多點連線畫弧線或輪廓）',
-      '- {"tool":"fill","color":"#ffcc00","at":[x,y]}（填色，請點在已封閉區域內部）',
+      '- {"tool":"pen","color":"#000000","size":8,"points":[[x1,y1],[x2,y2],...]}（自由筆畫）',
+      '- {"tool":"line","color":"#000000","size":6,"from":[x1,y1],"to":[x2,y2]}（直線）',
+      '- {"tool":"rect","color":"#000000","size":6,"from":[x1,y1],"to":[x2,y2]} / "rect_fill"（空心／實心矩形）',
+      '- {"tool":"circle","color":"#000000","size":6,"from":[x1,y1],"to":[x2,y2]} / "circle_fill"（空心／實心圓形與橢圓）',
+      '- {"tool":"fill","color":"#ffcc00","at":[x,y]}（油漆桶填色，請點在已封閉區域內部）',
     ].join('\n');
 
     const pass1Prompt = [

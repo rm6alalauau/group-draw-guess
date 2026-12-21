@@ -65,12 +65,12 @@ export class GameEngine extends EventEmitter {
     this.rootDir = rootDir;
     this.wordsDir = path.join(rootDir, 'words');
     this.logDir = path.join(rootDir, 'logs');
-    this.botsFile = path.join(rootDir, 'bots.json');
+    this.personasFile = path.join(rootDir, 'personas.json');
     this.providerStatus = providerStatus; // { gemini: bool, openai: bool }
     fs.mkdirSync(this.logDir, { recursive: true });
 
     this.themes = this.loadThemes();
-    this.bots = this.loadBots();
+    this.personas = this.loadPersonas();
 
     const defaultTheme = process.env.DEFAULT_THEME || 'general';
     this.settings = {
@@ -88,13 +88,9 @@ export class GameEngine extends EventEmitter {
     // 玩家管理
     this.humans = new Map(); // id -> { id, name, color, token, connected, lastSeen, isHost, human: true }
     this.tokenToHumanId = new Map();
-    this.externalAgents = new Map(); // id -> { id, name, color, token, model, nickname, style, human: false, externalAgent: true, configured: true, connected: true, lastSeen }
+    this.externalAgents = new Map(); // id -> 外部 Agent（例如 Muse）
     this.tokenToAgentId = new Map();
-    this.enabledBotIds = new Set(
-      this.bots
-        .filter(b => b.enabledByDefault && this.providerStatus[b.provider])
-        .map(b => b.id)
-    );
+    this.selectedBots = []; // 房主於大廳從 API 清單動態挑選加入的 AI 模型選手
 
     // 遊戲狀態
     this.game = null; // 進行中或已結束的比賽
@@ -127,18 +123,13 @@ export class GameEngine extends EventEmitter {
     return map;
   }
 
-  loadBots() {
-    if (!fs.existsSync(this.botsFile)) return [];
+  loadPersonas() {
+    if (!fs.existsSync(this.personasFile)) return {};
     try {
-      const raw = JSON.parse(fs.readFileSync(this.botsFile, 'utf8'));
-      return raw.map(b => ({
-        ...b,
-        human: false,
-        configured: Boolean(this.providerStatus[b.provider]),
-      }));
+      return JSON.parse(fs.readFileSync(this.personasFile, 'utf8'));
     } catch (err) {
-      console.error('載入 bots.json 失敗:', err.message);
-      return [];
+      console.error('載入 personas.json 失敗:', err.message);
+      return {};
     }
   }
 
@@ -191,20 +182,19 @@ export class GameEngine extends EventEmitter {
       connected: h.connected,
       model: h.isHost ? '房主' : '真人玩家',
     }));
-    const bots = this.bots
-      .filter(b => this.enabledBotIds.has(b.id))
-      .map(b => ({
-        id: b.id,
-        name: b.name,
-        color: b.color,
-        human: false,
-        provider: b.provider,
-        model: b.model,
-        nickname: b.nickname,
-        style: b.style,
-        configured: b.configured,
-        connected: b.configured,
-      }));
+    const bots = this.selectedBots.map(b => ({
+      id: b.id,
+      name: b.name, // 名稱直接使用模型本身名稱
+      color: b.color,
+      human: false,
+      provider: b.provider,
+      model: b.model,
+      vendorName: b.vendorName,
+      nickname: b.nickname,
+      style: b.style,
+      configured: Boolean(this.providerStatus[b.provider]),
+      connected: Boolean(this.providerStatus[b.provider]),
+    }));
     const agents = [...this.externalAgents.values()].map(a => ({
       id: a.id,
       name: a.name,
@@ -245,7 +235,7 @@ export class GameEngine extends EventEmitter {
   getPlayerById(id) {
     return this.getMatchPlayers().find(p => p.id === id)
       || this.getLobbyPlayers().find(p => p.id === id)
-      || this.bots.find(b => b.id === id)
+      || this.selectedBots.find(b => b.id === id)
       || null;
   }
 
@@ -532,6 +522,60 @@ export class GameEngine extends EventEmitter {
     if (!h || !h.isHost) fail('只有房主可以執行這個操作', 403);
   }
 
+  addBot(actorId, { provider, model }) {
+    this.assertHost(actorId);
+    if (this.round?.phase === 'drawing') fail('本輪進行中無法增減 AI 選手');
+    const cleanProvider = String(provider || '').trim().toLowerCase();
+    if (!['gemini', 'openai'].includes(cleanProvider)) fail('目前支援的 API 廠商為 gemini 或 openai');
+    if (!this.providerStatus[cleanProvider]) fail(`伺服器尚未設定 ${cleanProvider.toUpperCase()} API Key`);
+
+    const cleanModel = String(model || '').trim().slice(0, 64);
+    if (!cleanModel) fail('請選擇模型名稱');
+    if (this.selectedBots.some(b => b.provider === cleanProvider && b.model === cleanModel)) {
+      fail(`模型 ${cleanModel} 已經在參賽名單中`);
+    }
+    if (this.selectedBots.length >= 8) fail('最多同時加入 8 位 API AI 選手');
+
+    const persona = this.personas[cleanProvider] || {
+      vendorName: cleanProvider === 'gemini' ? 'Google Gemini' : 'OpenAI',
+      color: cleanProvider === 'gemini' ? '#8154d8' : '#10a37f',
+      nickname: cleanModel,
+      style: '活潑愛互動的猜畫選手，簡短回應大家。',
+    };
+
+    // 同廠商加多個模型時微調代表色，方便場上區分
+    const sameVendorCount = this.selectedBots.filter(b => b.provider === cleanProvider).length;
+    const color = sameVendorCount === 0
+      ? persona.color
+      : AVATAR_COLORS[(this.selectedBots.length + 3) % AVATAR_COLORS.length];
+
+    const bot = {
+      id: `bot_${cleanProvider}_${crypto.randomBytes(3).toString('hex')}`,
+      name: cleanModel, // 名稱直接用模型本身名稱
+      provider: cleanProvider,
+      model: cleanModel,
+      vendorName: persona.vendorName || cleanProvider,
+      color,
+      nickname: persona.nickname || cleanModel,
+      style: persona.style || '',
+      human: false,
+      configured: true,
+    };
+
+    this.selectedBots.push(bot);
+    this.emitBroadcast();
+    return bot;
+  }
+
+  removeBot(actorId, botId) {
+    this.assertHost(actorId);
+    if (this.round?.phase === 'drawing') fail('本輪進行中無法增減 AI 選手');
+    const before = this.selectedBots.length;
+    this.selectedBots = this.selectedBots.filter(b => b.id !== botId);
+    if (this.selectedBots.length === before) fail('找不到指定的 AI 選手');
+    this.emitBroadcast();
+  }
+
   // ===== 大廳設定 =====
   updateSettings(actorId, patch) {
     this.assertHost(actorId);
@@ -559,15 +603,6 @@ export class GameEngine extends EventEmitter {
     if (patch.maxGuesses !== undefined) {
       const n = Math.round(Number(patch.maxGuesses));
       this.settings.maxGuesses = Number.isFinite(n) && n >= 0 ? clamp(n, 0, 20) : 5;
-    }
-    if (Array.isArray(patch.enabledBotIds)) {
-      const validIds = new Set(this.bots.map(b => b.id));
-      const next = new Set();
-      for (const id of patch.enabledBotIds) {
-        const bot = this.bots.find(b => b.id === id);
-        if (validIds.has(id) && bot?.configured) next.add(id);
-      }
-      this.enabledBotIds = next;
     }
 
     this.emitBroadcast();
@@ -981,11 +1016,26 @@ export class GameEngine extends EventEmitter {
 
   cleanAction(a) {
     const tool = a?.tool;
-    if (tool === 'undo' || tool === 'clear') return { tool };
+    const clientOpId = typeof a?.clientOpId === 'string' ? a.clientOpId.slice(0, 48) : undefined;
+    const withOp = obj => (clientOpId ? { ...obj, clientOpId } : obj);
+
+    if (tool === 'undo' || tool === 'clear') return withOp({ tool });
     if (tool === 'fill') {
       const color = (a.color ?? '#000000').toLowerCase();
       if (!isHex(color)) fail(`顏色格式應為 #rrggbb：${color}`);
-      return { tool, color, at: this.cleanPoint(a.at) };
+      return withOp({ tool, color, at: this.cleanPoint(a.at) });
+    }
+    if (['line', 'rect', 'rect_fill', 'circle', 'circle_fill'].includes(tool)) {
+      const color = (a.color ?? '#000000').toLowerCase();
+      if (!isHex(color)) fail(`顏色格式應為 #rrggbb：${color}`);
+      const size = clamp(Math.round(+a.size || 6), 1, 48);
+      return withOp({
+        tool,
+        color,
+        size,
+        from: this.cleanPoint(a.from),
+        to: this.cleanPoint(a.to),
+      });
     }
     if (tool === 'pen' || tool === 'eraser') {
       if (!Array.isArray(a.points) || !a.points.length) fail('points 不能為空');
@@ -993,13 +1043,14 @@ export class GameEngine extends EventEmitter {
       const color = tool === 'eraser' ? '#ffffff' : (a.color ?? '#000000').toLowerCase();
       if (!isHex(color)) fail(`顏色格式應為 #rrggbb：${color}`);
       const size = clamp(Math.round(+a.size || (tool === 'eraser' ? 20 : 6)), 1, 48);
-      return { tool, color, size, points: pts };
+      return withOp({ tool, color, size, points: pts });
     }
     fail(`不支援的工具：${tool}`);
   }
 
   actionDuration(action) {
     if (action.tool === 'fill') return 260;
+    if (['line', 'rect', 'rect_fill', 'circle', 'circle_fill'].includes(action.tool)) return 260;
     if (!action.points) return 180;
     let dist = 0;
     for (let i = 1; i < action.points.length; i++) {
@@ -1124,24 +1175,15 @@ export class GameEngine extends EventEmitter {
         roundSeconds: this.settings.roundSeconds,
         totalRounds: this.settings.totalRounds,
         maxGuesses: this.settings.maxGuesses,
-        enabledBotIds: [...this.enabledBotIds],
       },
+      providers: this.providerStatus,
+      personas: this.personas,
+      selectedBots: this.selectedBots,
       themes: [...this.themes.values()].map(t => ({
         id: t.id,
         name: t.name,
         description: t.description,
         count: t.words.length,
-      })),
-      bots: this.bots.map(b => ({
-        id: b.id,
-        name: b.name,
-        provider: b.provider,
-        model: b.model,
-        color: b.color,
-        nickname: b.nickname,
-        style: b.style,
-        configured: b.configured,
-        enabled: this.enabledBotIds.has(b.id),
       })),
       players,
       game: this.game

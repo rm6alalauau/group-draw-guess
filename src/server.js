@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { loadEnv } from './env.js';
-import { getProviderStatus } from './ai-providers.js';
+import { getProviderStatus, listAllProviderModels } from './ai-providers.js';
 import { GameEngine } from './game-engine.js';
 import { BotRunner } from './bot-runner.js';
 import { renderCanvasToPng, hasVisibleInk } from './canvas-render.js';
@@ -153,6 +153,16 @@ const server = http.createServer(async (req, res) => {
           count: t.words.length,
         })),
       });
+    }
+
+    if (url.pathname === '/api/models' && req.method === 'GET') {
+      const token = url.searchParams.get('token');
+      if (!engine.authHumanToken(token)) {
+        return sendJson(res, { error: '請先加入房間' }, 401);
+      }
+      const force = url.searchParams.get('refresh') === '1';
+      const providers = await listAllProviderModels(force);
+      return sendJson(res, { providers, personas: engine.personas });
     }
 
     if (url.pathname === '/api/join' && req.method === 'POST') {
@@ -358,6 +368,12 @@ wss.on('connection', (ws, req) => {
           break;
         case 'update_settings':
           engine.updateSettings(playerId, msg.settings || {});
+          break;
+        case 'add_bot':
+          engine.addBot(playerId, { provider: msg.provider, model: msg.model });
+          break;
+        case 'remove_bot':
+          engine.removeBot(playerId, msg.botId);
           break;
         case 'start_match':
           engine.startMatch(playerId);

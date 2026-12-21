@@ -8,7 +8,7 @@ RUN npm ci --omit=dev
 COPY src ./src
 COPY public ./public
 COPY words ./words
-COPY bots.json ./bots.json
+COPY personas.json ./personas.json
 
 RUN mkdir -p /app/logs
 

@@ -76,23 +76,34 @@
           <div id="overlay"></div>
         </div>
         <div id="toolbar" class="off">
-          <div id="palette"></div>
+          <div class="color-section">
+            <label id="custom-color-wrap" title="自訂顏色">
+              <input type="color" id="custom-color" value="#000000">
+            </label>
+            <div id="palette"></div>
+          </div>
           <div class="sep"></div>
           <div class="tool-group">
             <button type="button" data-tool="pen" title="畫筆"><i data-icon="pen"></i></button>
-            <button type="button" data-tool="fill" title="油漆桶"><i data-icon="fill"></i></button>
             <button type="button" data-tool="eraser" title="橡皮擦"><i data-icon="eraser"></i></button>
+            <button type="button" data-tool="fill" title="油漆桶填滿"><i data-icon="fill"></i></button>
+            <button type="button" data-tool="line" title="直線（按住 Shift 鎖定 45°）"><i data-icon="line"></i></button>
+            <button type="button" data-tool="rect" title="空心矩形（按住 Shift 畫正方形）"><i data-icon="rect"></i></button>
+            <button type="button" data-tool="rect_fill" title="實心矩形（按住 Shift 畫正方形）"><i data-icon="rect_fill"></i></button>
+            <button type="button" data-tool="circle" title="空心圓／橢圓（按住 Shift 畫正圓）"><i data-icon="circle"></i></button>
+            <button type="button" data-tool="circle_fill" title="實心圓／橢圓（按住 Shift 畫正圓）"><i data-icon="circle_fill"></i></button>
           </div>
           <div class="sep"></div>
           <div class="tool-group">
-            <button type="button" data-size="3" title="細"><b style="width:5px;height:5px"></b></button>
-            <button type="button" data-size="7" title="中"><b style="width:10px;height:10px"></b></button>
-            <button type="button" data-size="14" title="粗"><b style="width:15px;height:15px"></b></button>
-            <button type="button" data-size="26" title="特粗"><b style="width:21px;height:21px"></b></button>
+            <button type="button" data-size="3" title="極細"><b style="width:4px;height:4px"></b></button>
+            <button type="button" data-size="7" title="細"><b style="width:8px;height:8px"></b></button>
+            <button type="button" data-size="12" title="中"><b style="width:12px;height:12px"></b></button>
+            <button type="button" data-size="20" title="粗"><b style="width:16px;height:16px"></b></button>
+            <button type="button" data-size="32" title="特粗"><b style="width:21px;height:21px"></b></button>
           </div>
           <div class="sep"></div>
           <div class="tool-group">
-            <button type="button" data-act="undo" title="復原上一筆"><i data-icon="undo"></i></button>
+            <button type="button" data-act="undo" title="復原上一筆（Ctrl+Z）"><i data-icon="undo"></i></button>
             <button type="button" data-act="clear" title="清空畫布"><i data-icon="trash"></i></button>
           </div>
         </div>

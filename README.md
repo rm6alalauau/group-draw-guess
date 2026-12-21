@@ -8,8 +8,13 @@
 - **桌機與手機全響應式（RWD）**：手機直式畫面自動切換為觸控畫板＋底部聊天猜題分頁，鎖定畫布捲動防誤觸。
 - **內建 Gemini 與 OpenAI（ChatGPT）AI 選手**：
   - 使用官方 `@google/genai`（Interactions API）與 OpenAI Chat Completions Vision API。
-  - 保留活潑的二創角色人設，可在 `bots.json` 自由新增、修改角色個性與模型。
-  - **伺服器端純 JS 畫布算圖**：後端直接把筆畫轉成 PNG 給 AI 看圖，就算所有玩家都用手機或切換背景，AI 依然穩定看圖猜詞。
+  - **動態查詢 API 可用模型**：不寫死模型清單，填入 API Key 後於大廳直接下拉挑選可調用模型，場上顯示名稱直接使用模型本身名稱。
+  - **依廠商區分角色人設（`personas.json`）**：沿用原專案人設風格（Gemini 貓系哈基米、OpenAI 防禦龍／做題龍，並預留 Claude 大小姐人設）。
+  - **同時支援外部 AI Agent（如 Muse）免 API Key 參賽**：提供 `/api/agent/join`、`/api/state?wait=1`、`/api/draw`、`/api/guess`、`/api/say`、`/api/canvas.png` 完整 HTTP 介面。
+  - **伺服器端純 JS 畫布算圖**：後端直接把筆畫與幾何圖形轉成 PNG 給 AI 看圖，就算所有玩家都用手機或切換背景，AI 依然穩定看圖猜詞。
+- **Gartic.io 等級繪圖工具與零延遲本地繪圖**：
+  - 畫手端採本地樂觀即時渲染，完全不受遠端主機延遲影響、絕不閃爍。
+  - 內建畫筆、橡皮擦、油漆桶填滿、直線、空心／實心矩形、空心／實心圓形與橢圓（按住 Shift 畫正圓／正方形／45° 直線）、自訂取色器、5 段筆刷粗細、`Ctrl+Z` 復原與清空。
 - **Gartic.io 風格 6 大繁體題庫＋群組自訂題庫**：
   - 內建「綜合日常、動物世界、美食與飲料、動漫與電影、電玩與遊戲、動作與成語」共 420+ 題。
   - 房主可在大廳直接切換題庫，或切到「群組自訂題庫」即時貼上群組內部梗開局。
@@ -36,13 +41,8 @@ npm start
 
 ## 自訂 AI 角色與題庫
 
-### 1. 修改或新增 AI 角色（`bots.json`）
-直接編輯根目錄的 `bots.json`，重啟伺服器即生效（使用 Docker Compose 時已掛載，不需重編映像檔）：
-- `provider`：填入 `"gemini"` 或 `"openai"`
-- `model`：
-  - Gemini 建議：`gemini-4-hydrogen`（快速平衡）或 `gemini-4-neon`（創意與理解更強）
-  - OpenAI 建議：`gpt-4o-mini` 或 `gpt-4o`
-- `nickname` / `style`：角色的稱呼與聊天嘴砲風格
+### 1. 修改廠商 AI 人設（`personas.json`）
+直接編輯根目錄的 `personas.json` 即可自訂各廠商（`gemini`、`openai`、`claude`）的稱呼、代表色與聊天嘴砲風格，重啟伺服器即生效（使用 Docker Compose 時已掛載，不需重編映像檔）。模型本身則在網頁大廳直接從 API 即時查詢並挑選。
 
 ### 2. 新增固定題庫（`words/*.json`）
 在 `words/` 新增一個 `.json` 檔（例如 `words/group-memes.json`），格式如下：
@@ -67,7 +67,7 @@ cp .env.example .env
 nano .env # 設定 ROOM_PASSCODE、GEMINI_API_KEY、OPENAI_API_KEY
 docker compose up -d --build
 ```
-因為 `docker-compose.yml` 已掛載 `./words`、`./bots.json` 與 `./logs`，日後更新題庫或角色只要改檔後 `docker compose restart` 即可。
+因為 `docker-compose.yml` 已掛載 `./words`、`./personas.json` 與 `./logs`，日後更新題庫或人設只要改檔後 `docker compose restart` 即可。
 
 ### 方式二：直接用 Node.js + systemd
 ```bash

@@ -1,4 +1,4 @@
-// 群組專用你畫我猜 · 前端（WebSocket 即時同步、純繁體中文、桌機與手機響應式、回放模式）
+// 群組專用你畫我猜 · 前端（零延遲本地樂觀繪圖、Gartic.io 全圖形工具、動態 API 模型選單、純繁體中文）
 const qs = new URLSearchParams(location.search);
 const REPLAY_URL = qs.get('replay');
 let replaySpeed = Number(qs.get('speed')) || 1;
@@ -7,6 +7,7 @@ let replayReveal = qs.has('reveal');
 const W = 800;
 const H = 600;
 const SPEECH_MS = 6000;
+const SHAPE_TOOLS = new Set(['line', 'rect', 'rect_fill', 'circle', 'circle_fill']);
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -15,6 +16,11 @@ const ICONS = {
   pen: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/>',
   fill: '<path d="m19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11Z"/><path d="m5 2 5 5"/><path d="M2 13h15"/><path d="M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4Z"/>',
   eraser: '<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>',
+  line: '<line x1="5" y1="19" x2="19" y2="5"/>',
+  rect: '<rect x="4" y="5" width="16" height="14" rx="1.5"/>',
+  rect_fill: '<rect x="4" y="5" width="16" height="14" rx="1.5" fill="currentColor"/>',
+  circle: '<ellipse cx="12" cy="12" rx="8.5" ry="7.5"/>',
+  circle_fill: '<ellipse cx="12" cy="12" rx="8.5" ry="7.5" fill="currentColor"/>',
   undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/>',
   trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
@@ -42,6 +48,9 @@ paper.width = W;
 paper.height = H;
 const pctx = paper.getContext('2d', { willReadFrequently: true });
 
+let opSeq = 1;
+const nextOpId = () => `op_${Date.now().toString(36)}_${opSeq++}`;
+
 const S = {
   token: sessionStorage.getItem('draw_token') || '',
   you: null,
@@ -55,17 +64,22 @@ const S = {
   byId: {},
   config: { width: W, height: H, roundSeconds: 75, totalRounds: 6, maxGuesses: 5 },
   settings: null,
+  providers: { gemini: false, openai: false },
+  personas: {},
+  selectedBots: [],
+  availableModels: { gemini: null, openai: null }, // 從 /api/models 動態拉取
+  loadingModels: false,
   themes: [],
-  bots: [],
   game: null,
   round: null,
   auto: null,
   autoPaused: false,
   replays: [],
 
+  // 零延遲本地樂觀繪圖佇列（不受遠端延遲影響！）
+  pendingOps: [], // [{ clientOpId, action }]
   remoteLiveStroke: null,
-  locals: [],
-  drawing: null,
+  drawing: null, // 正在拖曳中的筆畫或幾何圖形
   lastLiveSent: 0,
 
   tool: 'pen',
@@ -95,7 +109,30 @@ function sendWs(payload) {
   }
 }
 
-// ===== 畫布繪圖 =====
+// ===== 動態拉取各廠商 API 模型清單 =====
+async function fetchAvailableModels(force = false) {
+  if (!S.token || S.loadingModels) return;
+  if (!S.providers.gemini && !S.providers.openai) return;
+  S.loadingModels = true;
+  S.lobbyRenderSig = '';
+  updateUI();
+  try {
+    const res = await fetch(`/api/models?token=${encodeURIComponent(S.token)}${force ? '&refresh=1' : ''}`);
+    if (res.ok) {
+      const data = await res.json();
+      S.availableModels = data.providers || { gemini: null, openai: null };
+      if (data.personas) S.personas = data.personas;
+    }
+  } catch (err) {
+    console.warn('拉取模型清單失敗', err);
+  } finally {
+    S.loadingModels = false;
+    S.lobbyRenderSig = '';
+    updateUI();
+  }
+}
+
+// ===== 畫布繪圖（支援 Gartic.io 全套圖形工具） =====
 function clearPaper() {
   pctx.fillStyle = '#ffffff';
   pctx.fillRect(0, 0, W, H);
@@ -137,6 +174,39 @@ function strokePath(c, a, p) {
   c.stroke();
 }
 
+function drawShape(c, a) {
+  if (!a.from || !a.to) return;
+  const [x1, y1] = a.from;
+  const [x2, y2] = a.to;
+  c.strokeStyle = c.fillStyle = a.color;
+  c.lineWidth = a.size || 6;
+  c.lineCap = c.lineJoin = 'round';
+
+  if (a.tool === 'line') {
+    c.beginPath();
+    c.moveTo(x1, y1);
+    c.lineTo(x2, y2);
+    c.stroke();
+    return;
+  }
+
+  const x = Math.min(x1, x2);
+  const y = Math.min(y1, y2);
+  const w = Math.abs(x2 - x1);
+  const h = Math.abs(y2 - y1);
+
+  if (a.tool === 'rect') {
+    c.strokeRect(x, y, w, h);
+  } else if (a.tool === 'rect_fill') {
+    c.fillRect(x, y, w, h);
+  } else if (a.tool === 'circle' || a.tool === 'circle_fill') {
+    c.beginPath();
+    c.ellipse(x + w / 2, y + h / 2, Math.max(0.5, w / 2), Math.max(0.5, h / 2), 0, 0, Math.PI * 2);
+    if (a.tool === 'circle_fill') c.fill();
+    else c.stroke();
+  }
+}
+
 function floodFill(c, x, y, hex) {
   const img = c.getImageData(0, 0, W, H);
   const d = new Uint32Array(img.data.buffer);
@@ -173,49 +243,77 @@ function floodFill(c, x, y, hex) {
 function applyAction(c, a) {
   if (a.tool === 'clear') { c.fillStyle = '#ffffff'; c.fillRect(0, 0, W, H); }
   else if (a.tool === 'fill') floodFill(c, a.at[0], a.at[1], a.color);
+  else if (SHAPE_TOOLS.has(a.tool)) drawShape(c, a);
   else strokePath(c, a, 1);
 }
 
-let drawnIds = [];
+// ===== 零延遲本地樂觀渲染引擎 =====
+let drawnKeys = [];
 let paperKey = '';
 
 function renderBoard() {
   const r = S.round;
+  const isLocalDrawer = !REPLAY_URL && r && r.drawer === S.you;
   const t = r ? Math.min(now(), r.endedAt ?? r.endAt ?? Infinity) : 0;
   const done = [];
   let partial = null;
 
   if (r && r.actions) {
+    // 1. 伺服器已確認的動作：若是本地畫手自己，完全忽略時間軸延遲，即時完整顯示！
+    const confirmedOpIds = new Set();
     for (const a of r.actions) {
-      if (a.start > t) break;
-      if (a.end > t) {
-        partial = { a, p: (t - a.start) / Math.max(1, a.end - a.start) };
-        break;
+      if (a.clientOpId) confirmedOpIds.add(a.clientOpId);
+      if (!isLocalDrawer) {
+        if (a.start > t) break;
+        if (a.end > t) {
+          partial = { a, p: (t - a.start) / Math.max(1, a.end - a.start) };
+          break;
+        }
       }
       if (a.tool === 'undo') done.pop();
-      else done.push(a);
+      else done.push({ key: `s:${a.id}`, action: a });
+    }
+
+    // 2. 清除已被伺服器確認的本地樂觀操作，並疊加尚未回傳的本地操作（0ms 零閃爍！）
+    if (isLocalDrawer && S.pendingOps.length) {
+      S.pendingOps = S.pendingOps.filter(op => !confirmedOpIds.has(op.clientOpId));
+      for (const op of S.pendingOps) {
+        if (op.action.tool === 'undo') done.pop();
+        else done.push({ key: `p:${op.clientOpId}`, action: op.action });
+      }
     }
   }
 
-  const ids = done.map(a => a.id);
-  const key = roundKey();
-  if (key !== paperKey || drawnIds.length > ids.length || drawnIds.some((id, i) => ids[i] !== id)) {
+  const keys = done.map(x => x.key);
+  const rk = roundKey();
+  if (rk !== paperKey || drawnKeys.length > keys.length || drawnKeys.some((k, i) => keys[i] !== k)) {
     clearPaper();
-    drawnIds = [];
-    paperKey = key;
+    drawnKeys = [];
+    paperKey = rk;
   }
-  for (const a of done.slice(drawnIds.length)) applyAction(pctx, a);
-  drawnIds = ids;
+  for (const item of done.slice(drawnKeys.length)) {
+    applyAction(pctx, item.action);
+  }
+  drawnKeys = keys;
 
   ctx.drawImage(paper, 0, 0);
-  if (partial && (partial.a.tool === 'pen' || partial.a.tool === 'eraser')) {
-    strokePath(ctx, partial.a, partial.p);
+
+  if (partial) {
+    if (partial.a.tool === 'pen' || partial.a.tool === 'eraser') {
+      strokePath(ctx, partial.a, partial.p);
+    } else if (SHAPE_TOOLS.has(partial.a.tool)) {
+      drawShape(ctx, partial.a);
+    }
   }
-  if (!REPLAY_URL && S.remoteLiveStroke && r?.phase === 'drawing' && !canDraw()) {
-    strokePath(ctx, S.remoteLiveStroke, 1);
+
+  // 觀看他人作畫的即時預覽
+  if (!REPLAY_URL && S.remoteLiveStroke && r?.phase === 'drawing' && !isLocalDrawer) {
+    applyAction(ctx, S.remoteLiveStroke);
   }
-  if (canDraw() && t < r.endAt) {
-    for (const a of S.locals) strokePath(ctx, a, 1);
+
+  // 本地畫手目前手指／滑鼠正在拖曳中的即時預覽
+  if (canDraw() && S.drawing) {
+    applyAction(ctx, S.drawing);
   }
 }
 
@@ -301,20 +399,25 @@ function playersHtml(r, ph, evs, total, delta) {
         status = `<span class="tag off">剩 ${Math.max(0, limit - misses)} 次</span>`;
       }
     } else if (!p.human) {
-      const badge = p.externalAgent ? '外部 AI' : p.provider === 'gemini' ? 'Gemini AI' : 'OpenAI';
+      const badge = p.externalAgent ? '外部 AI' : p.provider === 'gemini' ? 'Gemini' : 'OpenAI';
       status = `<span class="tag off">${badge}</span>`;
     }
 
     const crown = max > 0 && total[p.id] === max ? `<span class="crown">${icon('crown')}</span>` : '';
     const meTag = p.id === S.you ? '<span class="me-tag">我</span>' : '';
     const plus = r && delta[p.id] ? `<small>+${delta[p.id]}</small>` : '';
+    const subtitle = p.human
+      ? (p.isHost ? '房主' : '真人玩家')
+      : p.externalAgent
+        ? (p.model || '外部 AI Agent')
+        : `${p.vendorName || p.provider} · ${p.nickname || ''}`;
     const cls = [isDrawer && 'drawer', correct && 'correct', p.human && p.connected === false && 'offline'].filter(Boolean).join(' ');
 
     return `<div id="player-${p.id}" class="player ${cls}" style="--c:${p.color}">
       ${ava(p)}
       <div class="pinfo">
-        <div class="pname">${esc(p.name)}${meTag}${crown}</div>
-        <div class="pmodel">${esc(p.model || (p.isHost ? '房主' : '真人玩家'))}</div>
+        <div class="pname" title="${esc(p.name)}">${esc(p.name)}${meTag}${crown}</div>
+        <div class="pmodel">${esc(subtitle)}</div>
         <div class="pbottom">${status}<div class="pscore">${plus}${total[p.id] ?? 0}</div></div>
       </div>
       <div class="speech-bubble" hidden><span></span></div>
@@ -373,13 +476,46 @@ function feedHtml(r, e) {
   }
 }
 
+function renderVendorCard(providerKey) {
+  const persona = S.personas[providerKey] || {};
+  const vendorTitle = persona.vendorName || (providerKey === 'gemini' ? 'Google Gemini' : 'OpenAI');
+  const configured = Boolean(S.providers?.[providerKey]);
+  const info = S.availableModels?.[providerKey];
+  const models = info?.models || [];
+
+  let bodyHtml = '';
+  if (!configured) {
+    bodyHtml = '<div class="muted">未設定 API Key（不影響真人或外部 Agent 遊玩）</div>';
+  } else if (S.loadingModels && !models.length) {
+    bodyHtml = '<div class="muted">正在向 API 查詢可用模型…</div>';
+  } else if (info?.error && !models.length) {
+    bodyHtml = `<div class="muted" style="color:var(--red)">讀取失敗：${esc(info.error)}</div>`;
+  } else if (!models.length) {
+    bodyHtml = '<div class="muted">尚未載入模型，請點右上「重新整理」</div>';
+  } else {
+    const opts = models.map(m => `<option value="${esc(m.id)}">${esc(m.label || m.id)}</option>`).join('');
+    bodyHtml = `<div class="vendor-row">
+      <select data-vendor-select="${providerKey}">${opts}</select>
+      <button type="button" class="btn small primary" data-add-bot="${providerKey}">＋加入</button>
+    </div>`;
+  }
+
+  return `<div class="vendor-card">
+    <div class="vendor-head">
+      <span>${esc(vendorTitle)}</span>
+      <span class="pill" style="background:color-mix(in srgb, ${persona.color || '#5b5bf0'} 16%, #fff);color:${persona.color || '#5b5bf0'}">人設：${esc(persona.nickname || '預設')}</span>
+    </div>
+    ${bodyHtml}
+  </div>`;
+}
+
 function buildLobbyOverlayHtml() {
   const st = S.settings;
   if (!st) return '<div class="card"><h2>載入房間中…</h2></div>';
 
   const onlineHumans = S.players.filter(p => p.human && p.connected !== false).length;
   const externalAgents = S.players.filter(p => p.externalAgent);
-  const activeBots = S.bots.filter(b => b.enabled && b.configured).length + externalAgents.length;
+  const activeBots = S.selectedBots.length + externalAgents.length;
   const totalReady = onlineHumans + activeBots;
 
   const themeOptions = S.themes.map(t =>
@@ -391,23 +527,11 @@ function buildLobbyOverlayHtml() {
     ? '每行輸入一題，可選用冒號加同義詞，例如：珍珠奶茶:珍奶,波霸奶茶'
     : (currentThemeObj?.description || '');
 
-  const botCards = S.bots.map(b => {
-    const disabled = !S.isHost || !b.configured;
-    const providerTag = b.provider === 'gemini' ? 'Gemini' : 'OpenAI';
-    return `<label class="bot-item ${b.enabled && b.configured ? 'on' : ''} ${!b.configured ? 'disabled' : ''}" style="--c:${b.color}">
-      <input type="checkbox" data-bot-id="${esc(b.id)}" ${b.enabled && b.configured ? 'checked' : ''} ${disabled ? 'disabled' : ''}>
-      <div class="bot-meta">
-        <b>${esc(b.name)} <span class="pill">${providerTag}</span>${!b.configured ? '<span class="pill warn">未設定 Key</span>' : ''}</b>
-        <small>${esc(b.model)} · ${esc(b.nickname || '')}</small>
-      </div>
-    </label>`;
-  }).join('');
-
   if (!S.isHost) {
     const chosenName = st.themeId === 'custom' ? st.customThemeName : (currentThemeObj?.name || st.themeId);
     const botNames = [
       ...externalAgents.map(a => a.name),
-      ...S.bots.filter(b => b.enabled && b.configured).map(b => b.name),
+      ...S.selectedBots.map(b => b.name),
     ].join('、') || '無（純真人）';
     return `<div class="card lobby-card">
       <div class="lobby-head">
@@ -423,6 +547,18 @@ function buildLobbyOverlayHtml() {
       </div>
     </div>`;
   }
+
+  const selectedChips = S.selectedBots.length
+    ? S.selectedBots.map(b =>
+        `<span class="bot-chip" style="--c:${b.color}">
+          <span>${esc(b.name)}</span>
+          <small class="muted">(${esc(b.nickname || b.provider)})</small>
+          <button type="button" data-remove-bot="${esc(b.id)}" title="移除">×</button>
+        </span>`
+      ).join('')
+    : '<span class="muted">尚未加入 API 模型（若已有外部 Agent 如 Muse 或兩位以上真人即可直接開局）</span>';
+
+  const hasAnyProvider = Boolean(S.providers?.gemini || S.providers?.openai);
 
   return `<div class="card lobby-card">
     <div class="lobby-head">
@@ -462,8 +598,15 @@ function buildLobbyOverlayHtml() {
     </div>
 
     <div class="lobby-block">
-      <label class="lbl">勾選本場 AI 選手（於 bots.json 自訂人設與模型）</label>
-      <div class="bot-list">${botCards}</div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <label class="lbl">API 模型選配（依廠商套用人設，顯示名稱為模型本身）</label>
+        ${hasAnyProvider ? `<button type="button" id="btn-refresh-models" class="btn small" ${S.loadingModels ? 'disabled' : ''}>${S.loadingModels ? '查詢中…' : '重新整理模型'}</button>` : ''}
+      </div>
+      <div class="vendor-grid">
+        ${renderVendorCard('gemini')}
+        ${renderVendorCard('openai')}
+      </div>
+      <div class="selected-bots">${selectedChips}</div>
     </div>
 
     <div class="lobby-actions">
@@ -630,7 +773,6 @@ function updateDrawerPanel() {
     setEl('#me-label', `${me.name}${S.isHost ? '（房主）' : ''}`);
   }
 
-  // 回放清單
   const groups = [];
   if (S.game?.rounds?.length) {
     groups.push({ id: S.game.id, theme: `${S.game.theme}（本場）`, rounds: S.game.rounds });
@@ -679,14 +821,20 @@ function updateUI() {
   setEl('#players', playersHtml(r, ph, evs, total, delta), true);
   updateSpeech(evs, t);
 
-  // Overlay：大廳介面包含輸入框，只有設定或房主狀態改變時才重繪以免打斷輸入
   const overlayEl = $('#overlay');
   overlayEl.className = ph === 'drawing' ? '' : `show ${ph}`;
   if (ph === 'lobby') {
+    // 房主一進大廳且尚未載入模型清單時自動查詢一次
+    if (S.isHost && (S.providers.gemini || S.providers.openai) && !S.availableModels.gemini && !S.availableModels.openai && !S.loadingModels) {
+      fetchAvailableModels(false);
+    }
     const sig = JSON.stringify({
       isHost: S.isHost,
       settings: S.settings,
-      bots: S.bots.map(b => [b.id, b.enabled, b.configured]),
+      providers: S.providers,
+      selectedBots: S.selectedBots.map(b => b.id),
+      loadingModels: S.loadingModels,
+      modelsCount: [S.availableModels.gemini?.models?.length, S.availableModels.openai?.models?.length, S.availableModels.gemini?.error, S.availableModels.openai?.error],
       humans: S.players.filter(p => p.human).map(p => [p.id, p.connected]),
       agents: S.players.filter(p => p.externalAgent).map(p => p.id),
     });
@@ -716,12 +864,39 @@ function updateUI() {
   updateDrawerPanel();
 }
 
-// ===== 觸控與滑鼠畫畫 =====
+// ===== 本地樂觀送出動作（0ms 即時顯示，絕不閃爍） =====
+function commitLocalAction(action) {
+  const clientOpId = nextOpId();
+  const payload = { ...action, clientOpId };
+  S.pendingOps.push({ clientOpId, action: payload });
+  sendWs({ type: 'draw', actions: [payload] });
+}
+
+// ===== 觸控與滑鼠畫畫（自由畫筆 + Gartic.io 幾何圖形） =====
 function pointerPos(e) {
   const rect = board.getBoundingClientRect();
   return [
-    Math.round(((e.clientX - rect.left) * W) / rect.width),
-    Math.round(((e.clientY - rect.top) * H) / rect.height),
+    Math.min(W, Math.max(0, Math.round(((e.clientX - rect.left) * W) / rect.width))),
+    Math.min(H, Math.max(0, Math.round(((e.clientY - rect.top) * H) / rect.height))),
+  ];
+}
+
+function snapShapePoint(tool, from, to, shiftKey) {
+  if (!shiftKey) return to;
+  const dx = to[0] - from[0];
+  const dy = to[1] - from[1];
+  if (tool === 'line') {
+    const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+    const len = Math.hypot(dx, dy);
+    return [
+      Math.min(W, Math.max(0, Math.round(from[0] + Math.cos(angle) * len))),
+      Math.min(H, Math.max(0, Math.round(from[1] + Math.sin(angle) * len))),
+    ];
+  }
+  const side = Math.max(Math.abs(dx), Math.abs(dy));
+  return [
+    Math.min(W, Math.max(0, from[0] + Math.sign(dx || 1) * side)),
+    Math.min(H, Math.max(0, from[1] + Math.sign(dy || 1) * side)),
   ];
 }
 
@@ -730,19 +905,31 @@ board.addEventListener('pointerdown', e => {
   e.preventDefault();
   const p = pointerPos(e);
   if (S.tool === 'fill') {
-    sendWs({ type: 'draw', actions: [{ tool: 'fill', color: S.color, at: p }] });
+    commitLocalAction({ tool: 'fill', color: S.color, at: p });
     return;
   }
   board.setPointerCapture(e.pointerId);
+
+  if (SHAPE_TOOLS.has(S.tool)) {
+    S.drawing = {
+      tool: S.tool,
+      color: S.color,
+      size: S.size,
+      from: p,
+      to: p,
+      t0: performance.now(),
+    };
+    return;
+  }
+
   const eraser = S.tool === 'eraser';
   S.drawing = {
     tool: S.tool,
     color: eraser ? '#ffffff' : S.color,
-    size: eraser ? Math.min(44, S.size * 2) : S.size,
+    size: eraser ? Math.min(48, Math.round(S.size * 1.8)) : S.size,
     points: [p],
     t0: performance.now(),
   };
-  S.locals.push(S.drawing);
 });
 
 board.addEventListener('pointermove', e => {
@@ -750,8 +937,19 @@ board.addEventListener('pointermove', e => {
   if (!a) return;
   e.preventDefault();
   const p = pointerPos(e);
+
+  if (SHAPE_TOOLS.has(a.tool)) {
+    a.to = snapShapePoint(a.tool, a.from, p, e.shiftKey);
+    const nowMs = performance.now();
+    if (nowMs - S.lastLiveSent > 70) {
+      S.lastLiveSent = nowMs;
+      sendWs({ type: 'live_stroke', stroke: { tool: a.tool, color: a.color, size: a.size, from: a.from, to: a.to } });
+    }
+    return;
+  }
+
   const last = a.points.at(-1);
-  if (Math.hypot(p[0] - last[0], p[1] - last[1]) >= 3) {
+  if (Math.hypot(p[0] - last[0], p[1] - last[1]) >= 2.5) {
     a.points.push(p);
     const nowMs = performance.now();
     if (nowMs - S.lastLiveSent > 70) {
@@ -765,17 +963,31 @@ function finishStroke() {
   const a = S.drawing;
   if (!a) return;
   S.drawing = null;
-  sendWs({
-    type: 'draw',
-    actions: [{
+
+  if (SHAPE_TOOLS.has(a.tool)) {
+    // 若只是輕點沒拖開，略過無效零面積形狀
+    if (Math.hypot(a.to[0] - a.from[0], a.to[1] - a.from[1]) < 2) {
+      sendWs({ type: 'live_stroke', stroke: null });
+      return;
+    }
+    commitLocalAction({
       tool: a.tool,
       color: a.color,
       size: a.size,
-      points: a.points,
+      from: a.from,
+      to: a.to,
       duration: Math.round(performance.now() - a.t0),
-    }],
+    });
+    return;
+  }
+
+  commitLocalAction({
+    tool: a.tool,
+    color: a.color,
+    size: a.size,
+    points: a.points,
+    duration: Math.round(performance.now() - a.t0),
   });
-  S.locals = S.locals.filter(x => x !== a);
 }
 board.addEventListener('pointerup', finishStroke);
 board.addEventListener('pointercancel', finishStroke);
@@ -786,19 +998,30 @@ function syncToolbar() {
   document.querySelectorAll('[data-color]').forEach(b => b.classList.toggle('on', b.dataset.color === S.color));
   document.querySelectorAll('[data-tool]').forEach(b => b.classList.toggle('on', b.dataset.tool === S.tool));
   document.querySelectorAll('[data-size]').forEach(b => b.classList.toggle('on', +b.dataset.size === S.size));
+  const picker = $('#custom-color');
+  if (picker && picker.value.toLowerCase() !== S.color.toLowerCase()) {
+    picker.value = S.color;
+  }
 }
+$('#custom-color').addEventListener('input', e => {
+  S.color = e.target.value.toLowerCase();
+  if (S.tool === 'eraser') S.tool = 'pen';
+  syncToolbar();
+});
 $('#toolbar').addEventListener('click', e => {
   const b = e.target.closest('button');
   if (!b) return;
   if (b.dataset.color) { S.color = b.dataset.color; if (S.tool === 'eraser') S.tool = 'pen'; }
   if (b.dataset.tool) S.tool = b.dataset.tool;
   if (b.dataset.size) S.size = +b.dataset.size;
-  if (b.dataset.act) sendWs({ type: 'draw', actions: [{ tool: b.dataset.act }] });
+  if (b.dataset.act && canDraw()) {
+    commitLocalAction({ tool: b.dataset.act });
+  }
   syncToolbar();
 });
 syncToolbar();
 
-// ===== Overlay 互動（大廳設定 / 選詞 / 回大廳） =====
+// ===== Overlay 互動（大廳設定 / 選詞 / 模型增減 / 回大廳） =====
 $('#overlay').addEventListener('click', e => {
   const wordBtn = e.target.closest('[data-word]');
   if (wordBtn) {
@@ -807,6 +1030,23 @@ $('#overlay').addEventListener('click', e => {
   }
   if (e.target.closest('#btn-start-match')) {
     sendWs({ type: 'start_match' });
+    return;
+  }
+  if (e.target.closest('#btn-refresh-models')) {
+    fetchAvailableModels(true);
+    return;
+  }
+  const addBotBtn = e.target.closest('[data-add-bot]');
+  if (addBotBtn) {
+    const provider = addBotBtn.dataset.addBot;
+    const sel = $(`#overlay [data-vendor-select="${provider}"]`);
+    const model = sel?.value;
+    if (model) sendWs({ type: 'add_bot', provider, model });
+    return;
+  }
+  const rmBotBtn = e.target.closest('[data-remove-bot]');
+  if (rmBotBtn) {
+    sendWs({ type: 'remove_bot', botId: rmBotBtn.dataset.removeBot });
     return;
   }
   if (e.target.closest('#btn-apply-custom')) {
@@ -836,9 +1076,6 @@ $('#overlay').addEventListener('change', e => {
     sendWs({ type: 'update_settings', settings: { roundSeconds: Number(t.value) } });
   } else if (t.id === 'lobby-guesses') {
     sendWs({ type: 'update_settings', settings: { maxGuesses: Number(t.value) } });
-  } else if (t.dataset.botId) {
-    const checked = [...document.querySelectorAll('#overlay [data-bot-id]:checked')].map(el => el.dataset.botId);
-    sendWs({ type: 'update_settings', settings: { enabledBotIds: checked } });
   }
 });
 
@@ -909,6 +1146,11 @@ $('#mobile-tabs').addEventListener('click', e => {
 
 addEventListener('keydown', e => {
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && canDraw()) {
+    e.preventDefault();
+    commitLocalAction({ tool: 'undo' });
+    return;
+  }
   if (!REPLAY_URL && (e.key === 'h' || e.key === 'H')) {
     setDrawerOpen($('#drawer-panel').classList.contains('hidden'));
   }
@@ -943,8 +1185,10 @@ function connectWs() {
       S.isHost = d.isHost;
       S.config = d.config;
       S.settings = d.settings;
+      S.providers = d.providers || { gemini: false, openai: false };
+      S.personas = d.personas || {};
+      S.selectedBots = d.selectedBots || [];
       S.themes = d.themes || [];
-      S.bots = d.bots || [];
       S.players = d.players || [];
       S.byId = Object.fromEntries(S.players.map(p => [p.id, p]));
       S.game = d.game;
@@ -957,10 +1201,9 @@ function connectWs() {
       const newRk = roundKey();
       if (newRk !== oldRk) {
         S.lastRoundKey = newRk;
-        S.locals = [];
+        S.pendingOps = [];
         S.drawing = null;
         S.remoteLiveStroke = null;
-        // 新回合自動切換到最順手的輸入模式
         if (S.round) {
           S.chatMode = S.round.drawer === S.you ? 'say' : 'guess';
         }
@@ -969,8 +1212,13 @@ function connectWs() {
     } else if (msg.type === 'actions') {
       if (S.round && Array.isArray(msg.actions)) {
         const existingIds = new Set(S.round.actions.map(a => a.id));
+        const confirmedOpIds = new Set();
         for (const a of msg.actions) {
+          if (a.clientOpId) confirmedOpIds.add(a.clientOpId);
           if (!existingIds.has(a.id)) S.round.actions.push(a);
+        }
+        if (confirmedOpIds.size && S.pendingOps.length) {
+          S.pendingOps = S.pendingOps.filter(op => !confirmedOpIds.has(op.clientOpId));
         }
         S.remoteLiveStroke = null;
       }
@@ -1061,7 +1309,6 @@ async function initLive() {
     $('#passcode-field').classList.remove('hidden');
   }
 
-  // 若本分頁已有 token，直接嘗試靜默重連
   if (S.token) {
     const res = await fetch('/api/join', {
       method: 'POST',
