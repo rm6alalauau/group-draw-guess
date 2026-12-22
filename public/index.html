@@ -57,6 +57,9 @@
           </svg>
           <span id="time">75</span>
         </div>
+        <button type="button" id="sound-toggle" class="icon-btn" title="開啟／關閉遊戲音效">
+          <i data-icon="volume"></i>
+        </button>
         <button type="button" id="panel-toggle" class="icon-btn" title="房間面板與回放（H）">
           <i data-icon="settings"></i>
         </button>
@@ -186,10 +189,13 @@
       </section>
 
       <section class="drawer-section">
-        <h3>個人資訊</h3>
+        <h3>個人資訊與邀請</h3>
         <div class="me-row">
           <span id="me-label">尚未加入</span>
-          <button type="button" class="btn small danger" id="btn-leave">離開房間</button>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn small" id="btn-copy-link">複製邀請連結</button>
+            <button type="button" class="btn small danger" id="btn-leave">離開房間</button>
+          </div>
         </div>
       </section>
     </div>

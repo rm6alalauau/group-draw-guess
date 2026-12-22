@@ -27,6 +27,37 @@ export function normalizeAnswer(s) {
     .replace(/^(一隻|一頭|一條|一匹|一個|一顆|一杯|一碗|一盤|一張|一把|一輛|一台|一座|是)/, '');
 }
 
+// Gartic 風格「很接近了！」判斷（僅私密提示答題者本人，不洩露答案）
+export function isCloseGuess(inputNorm, candidates) {
+  if (!inputNorm || [...inputNorm].length < 2) return false;
+  const inChars = [...inputNorm];
+  for (const raw of candidates) {
+    const target = normalizeAnswer(raw);
+    if (!target || target === inputNorm) continue;
+    const tChars = [...target];
+    if (tChars.length < 2) continue;
+    if (tChars.length >= 3 && inChars.length >= 2 && (target.includes(inputNorm) || inputNorm.includes(target))) {
+      return true;
+    }
+    if (Math.abs(inChars.length - tChars.length) <= 1) {
+      let i = 0, j = 0, diffs = 0;
+      while (i < inChars.length && j < tChars.length) {
+        if (inChars[i] === tChars[j]) { i++; j++; }
+        else {
+          diffs++;
+          if (diffs > 1) break;
+          if (inChars.length > tChars.length) i++;
+          else if (tChars.length > inChars.length) j++;
+          else { i++; j++; }
+        }
+      }
+      diffs += (inChars.length - i) + (tChars.length - j);
+      if (diffs === 1) return true;
+    }
+  }
+  return false;
+}
+
 function fail(msg, status = 400) {
   const err = new Error(msg);
   err.status = status;
@@ -102,6 +133,8 @@ export class GameEngine extends EventEmitter {
     this.liveStroke = null; // 當輪真人正在畫但尚未放開的即時筆畫預覽
     this.chatLog = []; // 整場持續保留的聊天與系統紀錄（換輪不清空）
     this.chatSeq = 1;
+    this.lastChatAt = new Map(); // playerId -> timestamp（防連點洗版）
+    this._saveRoundTimer = null;
     this.historyGames = this.scanRecentReplays();
   }
 
@@ -209,7 +242,7 @@ export class GameEngine extends EventEmitter {
       nickname: a.nickname || a.name,
       style: a.style || '',
       configured: true,
-      connected: true,
+      connected: Date.now() - (a.lastSeen || 0) < 180_000,
     }));
     return [...humans, ...agents, ...bots];
   }
@@ -229,6 +262,9 @@ export class GameEngine extends EventEmitter {
           connected: Boolean(h?.connected),
           model: h?.isHost ? '房主' : '真人玩家',
         });
+      } else if (p.externalAgent) {
+        const a = this.externalAgents.get(p.id);
+        byId.set(p.id, { ...p, connected: Boolean(a && Date.now() - (a.lastSeen || 0) < 180_000) });
       } else {
         byId.set(p.id, { ...p, connected: true });
       }
@@ -281,6 +317,15 @@ export class GameEngine extends EventEmitter {
       }
     }
 
+    // 避免兩位同時在線的真人撞名：若已存在在線同名玩家，自動加上編號（例如 小明(2)）
+    let finalName = cleanName;
+    const onlineNames = new Set([...this.humans.values()].filter(h => h.connected).map(h => h.name));
+    if (onlineNames.has(finalName)) {
+      let suffix = 2;
+      while (onlineNames.has(`${cleanName.slice(0, 11)}(${suffix})`)) suffix++;
+      finalName = `${cleanName.slice(0, 11)}(${suffix})`;
+    }
+
     const id = 'h_' + crypto.randomBytes(4).toString('hex');
     const newToken = crypto.randomBytes(16).toString('hex');
     const chosenColor = isHex(color)
@@ -289,7 +334,7 @@ export class GameEngine extends EventEmitter {
 
     const player = {
       id,
-      name: cleanName,
+      name: finalName,
       color: chosenColor,
       token: newToken,
       connected: true,
@@ -513,6 +558,8 @@ export class GameEngine extends EventEmitter {
       this.auto = null;
       this.emit('stop-bots');
       console.log('[防燒額度保護] 房內目前無在線真人，已自動暫停流程並停止 AI 呼叫');
+    } else if (onlineHumans > 0 && !connected) {
+      this.checkRoundCompletionAfterPlayerChange(playerId, false);
     }
 
     this.emitBroadcast();
@@ -551,9 +598,34 @@ export class GameEngine extends EventEmitter {
       this.autoPaused = true;
       this.auto = null;
       this.emit('stop-bots');
+    } else {
+      this.checkRoundCompletionAfterPlayerChange(playerId, true);
     }
 
     this.emitBroadcast();
+  }
+
+  checkRoundCompletionAfterPlayerChange(playerId, explicitLeave) {
+    if (!this.round) return;
+    if (explicitLeave && this.round.drawer === playerId) {
+      if (this.round.phase === 'drawing') {
+        this.endRoundInternal('host', true);
+      } else if (this.round.phase === 'ready') {
+        this.round = null;
+        this.auto = null;
+        if (this.game && !this.matchOver() && this.getMatchPlayers().filter(p => p.connected !== false).length >= 2) {
+          this.newRoundInternal();
+        }
+      }
+      return;
+    }
+    if (this.round.phase === 'drawing' && playerId !== this.round.drawer) {
+      const activeGuessers = this.getMatchPlayers()
+        .filter(p => p.id !== this.round.drawer && (p.human || p.externalAgent ? p.connected : p.configured));
+      if (activeGuessers.length > 0 && activeGuessers.every(p => this.round.guesses[p.id]?.rank > 0)) {
+        this.endRoundInternal('all', true);
+      }
+    }
   }
 
   ensureHost() {
@@ -842,14 +914,28 @@ export class GameEngine extends EventEmitter {
     fs.writeFileSync(path.join(this.gameDir(), 'game.json'), JSON.stringify(toSave, null, 2));
   }
 
-  saveRound() {
+  saveRound(immediate = true) {
     if (!this.game || !this.round) return;
-    fs.mkdirSync(this.gameDir(), { recursive: true });
-    const payload = {
-      ...this.round,
-      players: this.getMatchPlayers(),
+    const writeNow = () => {
+      this._saveRoundTimer = null;
+      if (!this.game || !this.round) return;
+      try {
+        fs.mkdirSync(this.gameDir(), { recursive: true });
+        const payload = {
+          ...this.round,
+          players: this.getMatchPlayers(),
+        };
+        fs.writeFileSync(path.join(this.gameDir(), this.roundFile(this.round.no)), JSON.stringify(payload));
+      } catch (err) {
+        console.error('[寫入回合日誌失敗]', err.message);
+      }
     };
-    fs.writeFileSync(path.join(this.gameDir(), this.roundFile(this.round.no)), JSON.stringify(payload));
+    if (immediate) {
+      if (this._saveRoundTimer) clearTimeout(this._saveRoundTimer);
+      writeNow();
+    } else if (!this._saveRoundTimer) {
+      this._saveRoundTimer = setTimeout(writeNow, 1000);
+    }
   }
 
   schedule(action, seconds) {
@@ -1182,7 +1268,7 @@ export class GameEngine extends EventEmitter {
       });
 
       const activeGuessers = this.getMatchPlayers()
-        .filter(p => p.id !== this.round.drawer && (p.human ? p.connected : p.configured));
+        .filter(p => p.id !== this.round.drawer && (p.human || p.externalAgent ? p.connected : p.configured));
       const allCorrect = activeGuessers.length > 0
         && activeGuessers.every(p => this.round.guesses[p.id]?.rank > 0);
 
@@ -1224,6 +1310,14 @@ export class GameEngine extends EventEmitter {
     const text = String(rawText ?? '').trim().slice(0, 80);
     if (!text) fail('請輸入內容');
 
+    // 防連點洗版節流（150ms）
+    const nowMs = Date.now();
+    const prevAt = this.lastChatAt.get(playerId) || 0;
+    if (nowMs - prevAt < 150) {
+      return { throttled: true };
+    }
+    this.lastChatAt.set(playerId, nowMs);
+
     if (this.round && this.round.phase === 'drawing' && playerId !== this.round.drawer) {
       if (!this.round.guesses[playerId]) {
         this.round.guesses[playerId] = { count: 0, rank: 0 };
@@ -1246,7 +1340,7 @@ export class GameEngine extends EventEmitter {
             drawerPoints: DRAWER_POINTS,
           });
           const activeGuessers = this.getMatchPlayers()
-            .filter(p => p.id !== this.round.drawer && (p.human ? p.connected : p.configured));
+            .filter(p => p.id !== this.round.drawer && (p.human || p.externalAgent ? p.connected : p.configured));
           const allCorrect = activeGuessers.length > 0
             && activeGuessers.every(p => this.round.guesses[p.id]?.rank > 0);
           if (allCorrect) {
@@ -1258,10 +1352,11 @@ export class GameEngine extends EventEmitter {
         }
         // 未猜中：直接當一般聊天送出（同時顯示頭像氣泡，且自動防劇透打碼）
         g.count++;
+        const close = isCloseGuess(normalizedInput, candidates);
         const shown = this.mask(text, false);
         this.addEvent({ type: 'say', player: playerId, text: shown });
         this.emitBroadcast();
-        return { correct: false };
+        return { correct: false, close };
       }
     }
 
@@ -1346,10 +1441,11 @@ export class GameEngine extends EventEmitter {
     if (!this.round || this.round.phase !== 'drawing') fail('目前不在作畫階段');
     if (playerId !== this.round.drawer) fail('你不是本輪畫手', 403);
     if (!Array.isArray(actions) || !actions.length) fail('筆畫清單不能為空');
+    if (this.round.actions.length >= 600) fail('本輪筆畫數已達上限（600 筆）');
 
     const player = this.getPlayerById(playerId);
     const isHuman = Boolean(player?.human);
-    const cleaned = actions.map(a => this.cleanAction(a));
+    const cleaned = actions.slice(0, 40).map(a => this.cleanAction(a));
     const now = Date.now();
     const prevEnd = this.round.actions.at(-1)?.end ?? this.round.startAt;
     let next = Math.max(now, prevEnd);
@@ -1366,7 +1462,7 @@ export class GameEngine extends EventEmitter {
 
     this.round.actions.push(...added);
     if (isHuman) this.liveStroke = null;
-    this.saveRound();
+    this.saveRound(false);
 
     this.emit('actions-added', { actions: added, drawer: playerId });
     return {

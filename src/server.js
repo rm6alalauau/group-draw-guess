@@ -25,6 +25,29 @@ const providerStatus = getProviderStatus();
 const engine = new GameEngine({ rootDir: ROOT, providerStatus, adminPasscode: ADMIN_PASSCODE });
 const botRunner = new BotRunner(engine);
 
+// 簡易 IP 密碼錯誤防爆破限流（每分鐘最多 12 次失敗嘗試）
+const authFailsByIp = new Map();
+function getClientIp(req) {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
+  return req.socket?.remoteAddress || 'unknown';
+}
+function checkAuthRateLimit(ip) {
+  const now = Date.now();
+  const entry = authFailsByIp.get(ip);
+  if (!entry || now - entry.windowStart > 60_000) return true;
+  return entry.count < 12;
+}
+function recordAuthFail(ip) {
+  const now = Date.now();
+  const entry = authFailsByIp.get(ip);
+  if (!entry || now - entry.windowStart > 60_000) {
+    authFailsByIp.set(ip, { count: 1, windowStart: now });
+  } else {
+    entry.count++;
+  }
+}
+
 // 外部 AI Agent（如 Muse）長輪詢等候佇列
 const agentWaiters = new Set();
 function notifyAgentWaiters() {
@@ -158,11 +181,20 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/admin/auth' && req.method === 'POST') {
+      const ip = getClientIp(req);
+      if (!checkAuthRateLimit(ip)) {
+        return sendJson(res, { error: '嘗試次數過多，請 1 分鐘後再試' }, 429);
+      }
       const body = JSON.parse((await readBody(req)) || '{}');
       const human = engine.authHumanToken(body.token);
       if (!human) return sendJson(res, { error: '請先加入房間' }, 401);
-      const resAuth = engine.authenticateAdmin(human.id, body.passcode);
-      return sendJson(res, resAuth);
+      try {
+        const resAuth = engine.authenticateAdmin(human.id, body.passcode);
+        return sendJson(res, resAuth);
+      } catch (err) {
+        if (err.status === 401) recordAuthFail(ip);
+        throw err;
+      }
     }
 
     if (url.pathname === '/api/models' && req.method === 'GET') {
@@ -176,10 +208,15 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/join' && req.method === 'POST') {
+      const ip = getClientIp(req);
+      if (!checkAuthRateLimit(ip)) {
+        return sendJson(res, { error: '嘗試次數過多，請 1 分鐘後再試' }, 429);
+      }
       const body = JSON.parse((await readBody(req)) || '{}');
       // 已持有效 token 重連時免再輸密碼
       const existing = body.token ? engine.authHumanToken(body.token) : null;
       if (!existing && PASSCODE && String(body.passcode ?? '').trim() !== PASSCODE) {
+        recordAuthFail(ip);
         return sendJson(res, { error: '房間通關密碼錯誤' }, 401);
       }
       const player = engine.joinHuman({
@@ -479,6 +516,8 @@ wss.on('connection', (ws, req) => {
           const res = engine.chatOrGuess(playerId, msg.text);
           if (res?.correct && res.message) {
             sendWs(ws, { type: 'toast', level: 'ok', message: res.message });
+          } else if (res?.close) {
+            sendWs(ws, { type: 'toast', level: 'warn', message: '很接近了！再調整一下字詞～' });
           }
           break;
         }
@@ -550,4 +589,10 @@ process.on('SIGINT', () => {
 process.on('SIGTERM', () => {
   botRunner.stopAll();
   process.exit(0);
+});
+process.on('unhandledRejection', err => {
+  console.error('[未處理的非同步錯誤]', err?.message || err);
+});
+process.on('uncaughtException', err => {
+  console.error('[未捕獲的伺服器異常]', err?.stack || err);
 });

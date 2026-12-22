@@ -31,6 +31,8 @@ const ICONS = {
   send: '<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>',
   settings: '<path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/>',
   play: '<polygon points="6 3 20 12 6 21 6 3"/>',
+  volume: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>',
+  mute: '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" y1="9" x2="16" y2="15"/><line x1="16" y1="9" x2="22" y2="15"/>',
 };
 const icon = name => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ''}</svg>`;
 document.querySelectorAll('[data-icon]').forEach(el => { el.outerHTML = icon(el.dataset.icon); });
@@ -84,7 +86,10 @@ const S = {
   pendingOps: [], // [{ clientOpId, action }]
   remoteLiveStroke: null,
   drawing: null, // 正在拖曳中的筆畫或幾何圖形
+  activePointerId: null, // 鎖定單指觸控，避免手機手掌／多指誤觸扯斷筆畫
   lastLiveSent: 0,
+  muted: localStorage.getItem('draw_muted') === '1',
+  lastTickSecond: -1,
 
   tool: 'pen',
   color: '#000000',
@@ -112,6 +117,44 @@ function sendWs(payload) {
     S.ws.send(JSON.stringify(payload));
   }
 }
+
+// ===== 零依賴 Web Audio API 輕量遊戲音效 =====
+let audioCtx = null;
+function playTone(freqs, dur = 0.11, vol = 0.08, type = 'sine') {
+  if (S.muted || REPLAY_URL) return;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioCtx) audioCtx = new Ctx();
+    if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    const start = audioCtx.currentTime;
+    freqs.forEach((f, idx) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(f, start + idx * dur * 0.85);
+      gain.gain.setValueAtTime(vol, start + idx * dur * 0.85);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + idx * dur * 0.85 + dur);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(start + idx * dur * 0.85);
+      osc.stop(start + idx * dur * 0.85 + dur + 0.02);
+    });
+  } catch { /* ignore */ }
+}
+function syncSoundBtn() {
+  const btn = $('#sound-toggle');
+  if (!btn) return;
+  btn.innerHTML = icon(S.muted ? 'mute' : 'volume');
+  btn.title = S.muted ? '已靜音（點擊開啟音效）' : '音效開啟中（點擊靜音）';
+}
+syncSoundBtn();
+$('#sound-toggle')?.addEventListener('click', () => {
+  S.muted = !S.muted;
+  localStorage.setItem('draw_muted', S.muted ? '1' : '0');
+  syncSoundBtn();
+  if (!S.muted) playTone([523, 659], 0.08, 0.06);
+});
 
 // ===== 動態拉取各廠商 API 模型清單 =====
 async function fetchAvailableModels(force = false) {
@@ -683,11 +726,14 @@ function effects(evs, t) {
     if (e.type === 'correct') {
       const p = S.byId[e.player];
       pop(`${icon('check')} ${esc(p?.name || e.player)} 猜對了！+${e.points}`);
+      playTone([523.25, 659.25, 783.99], 0.09, 0.08, 'triangle');
     } else if (e.type === 'start') {
       pop('開始作畫！', 'info');
+      playTone([440, 587.33], 0.1, 0.07, 'sine');
     } else if (e.type === 'end') {
       const txt = { all: '全員猜對！', time: '時間到！', host: '本輪結束' }[e.reason] || '本輪結束';
       pop(txt, 'info');
+      playTone([523.25, 392], 0.14, 0.07, 'sine');
     }
   }
 }
@@ -834,6 +880,12 @@ function updateUI() {
   setEl('#time', String(left));
   $('#timer-ring').style.strokeDashoffset = 131.95 * (1 - ms / (roundSecs * 1000));
   $('#timer').classList.toggle('urgent', ph === 'drawing' && left <= 10);
+  if (ph === 'drawing' && left > 0 && left <= 10 && left !== S.lastTickSecond) {
+    S.lastTickSecond = left;
+    playTone([880], 0.04, 0.035, 'sine');
+  } else if (ph !== 'drawing') {
+    S.lastTickSecond = -1;
+  }
 
   setEl('#word', wordHtml(r, ph), true);
   setEl('#players', playersHtml(r, ph, evs, total, delta), true);
@@ -879,11 +931,14 @@ function updateUI() {
   const lastLogId = chatItems.at(-1)?.logId || chatItems.at(-1)?.id || 0;
   const fSig = `${REPLAY_URL ? roundKey() : S.game?.id || 'lobby'}|${chatItems.length}|${lastLogId}`;
   if (fSig !== feedSig) {
+    const feedEl = $('#feed');
+    // 智慧自動捲動：只有在原本接近底部時才自動捲到底，避免干擾玩家往上翻閱舊紀錄
+    const nearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 64;
     feedSig = fSig;
-    $('#feed').innerHTML = chatItems.length
+    feedEl.innerHTML = chatItems.length
       ? chatItems.map(e => feedHtml(r, e)).join('')
       : '<div class="sys">歡迎來到群組你畫我猜！直接打字即可聊天與猜題</div>';
-    $('#feed').scrollTop = 1e9;
+    if (nearBottom) feedEl.scrollTop = feedEl.scrollHeight;
   }
 
   effects(evs, t);
@@ -934,13 +989,17 @@ function snapShapePoint(tool, from, to, shiftKey) {
 
 board.addEventListener('pointerdown', e => {
   if (!canDraw()) return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  // 鎖定單指觸控，避免手機繪圖時第二根手指或掌心誤觸扯斷筆畫
+  if (S.drawing && S.activePointerId !== null && e.pointerId !== S.activePointerId) return;
   e.preventDefault();
   const p = pointerPos(e);
   if (S.tool === 'fill') {
     commitLocalAction({ tool: 'fill', color: S.color, at: p });
     return;
   }
-  board.setPointerCapture(e.pointerId);
+  S.activePointerId = e.pointerId;
+  try { board.setPointerCapture(e.pointerId); } catch { /* ignore */ }
 
   if (SHAPE_TOOLS.has(S.tool)) {
     S.drawing = {
@@ -966,7 +1025,7 @@ board.addEventListener('pointerdown', e => {
 
 board.addEventListener('pointermove', e => {
   const a = S.drawing;
-  if (!a) return;
+  if (!a || (S.activePointerId !== null && e.pointerId !== S.activePointerId)) return;
   e.preventDefault();
   const p = pointerPos(e);
 
@@ -991,13 +1050,17 @@ board.addEventListener('pointermove', e => {
   }
 });
 
-function finishStroke() {
+function finishStroke(e) {
   const a = S.drawing;
   if (!a) return;
+  if (e && S.activePointerId !== null && e.pointerId !== S.activePointerId) return;
   S.drawing = null;
+  S.activePointerId = null;
+
+  // 若剛好在放開手指前本輪已結束，不要再送出無效封包避免跳錯誤提示
+  if (!canDraw()) return;
 
   if (SHAPE_TOOLS.has(a.tool)) {
-    // 若只是輕點沒拖開，略過無效零面積形狀
     if (Math.hypot(a.to[0] - a.from[0], a.to[1] - a.from[1]) < 2) {
       sendWs({ type: 'live_stroke', stroke: null });
       return;
@@ -1047,6 +1110,8 @@ $('#toolbar').addEventListener('click', e => {
   if (b.dataset.tool) S.tool = b.dataset.tool;
   if (b.dataset.size) S.size = +b.dataset.size;
   if (b.dataset.act && canDraw()) {
+    // 畫布完全空白時略過無意義的復原／清空封包
+    if (drawnKeys.length === 0 && S.pendingOps.length === 0) return;
     commitLocalAction({ tool: b.dataset.act });
   }
   syncToolbar();
@@ -1187,6 +1252,13 @@ $('#drawer-panel').addEventListener('click', e => {
     if (targetId) sendWs({ type: 'transfer_host', targetId });
     return;
   }
+  if (e.target.closest('#btn-copy-link')) {
+    const url = location.origin + '/';
+    navigator.clipboard?.writeText(url)
+      .then(() => toast('已複製房間邀請連結！', 'ok'))
+      .catch(() => prompt('請手動複製房間網址：', url));
+    return;
+  }
   if (e.target.closest('#btn-leave')) {
     if (!confirm('確定要離開房間嗎？')) return;
     sendWs({ type: 'leave' });
@@ -1297,14 +1369,14 @@ function connectWs() {
       S.replays = d.replays || [];
 
       const newRk = roundKey();
+      if (newRk !== oldRk || S.round?.phase !== 'drawing') {
+        S.drawing = null;
+        S.activePointerId = null;
+      }
       if (newRk !== oldRk) {
         S.lastRoundKey = newRk;
         S.pendingOps = [];
-        S.drawing = null;
         S.remoteLiveStroke = null;
-        if (S.round) {
-          S.chatMode = S.round.drawer === S.you ? 'say' : 'guess';
-        }
       }
       updateUI();
     } else if (msg.type === 'actions') {

@@ -506,6 +506,7 @@ main { flex: 1; display: flex; gap: 12px; min-height: 0; justify-content: center
   animation: popIn 0.16s ease-out;
 }
 .toast.ok { background: var(--green); border-color: #0e5938; }
+.toast.warn { background: #c27803; border-color: #8f5600; }
 .toast.err { background: var(--red); border-color: #9e1f1f; }
 
 /* 手機分頁列（桌機隱藏） */
