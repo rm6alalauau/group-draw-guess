@@ -223,6 +223,7 @@ const server = http.createServer(async (req, res) => {
         name: body.name,
         color: body.color,
         token: body.token,
+        clientId: body.clientId,
       });
       return sendJson(res, {
         ok: true,

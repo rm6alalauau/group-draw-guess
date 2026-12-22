@@ -118,8 +118,9 @@ export class GameEngine extends EventEmitter {
     };
 
     // 玩家管理
-    this.humans = new Map(); // id -> { id, name, color, token, connected, lastSeen, isHost, human: true }
+    this.humans = new Map(); // id -> { id, name, color, token, clientId, connected, hasConnectedWs, offlineSince, lastSeen, isHost, isAdmin, human: true }
     this.tokenToHumanId = new Map();
+    this.clientIdToHumanId = new Map();
     this.externalAgents = new Map(); // id -> 外部 Agent（例如 Muse）
     this.tokenToAgentId = new Map();
     this.selectedBots = []; // 房主於大廳從 API 清單動態挑選加入的 AI 模型選手
@@ -282,44 +283,65 @@ export class GameEngine extends EventEmitter {
   }
 
   // ===== 玩家加入／斷線／房主管理 =====
-  joinHuman({ name, color, token }) {
-    // 嘗試用舊 token 重連
+  joinHuman({ name, color, token, clientId }) {
+    const cleanName = String(name ?? '').trim().slice(0, 14);
+    const cleanClientId = typeof clientId === 'string' ? clientId.trim().slice(0, 64) : '';
+
+    // 1. 優先以舊 token 重連
     if (token && this.tokenToHumanId.has(token)) {
       const existing = this.humans.get(this.tokenToHumanId.get(token));
       if (existing) {
-        const cleanName = String(name ?? '').trim().slice(0, 14);
         if (cleanName) existing.name = cleanName;
         if (isHex(color)) existing.color = color;
-        existing.connected = true;
-        existing.offlineSince = null;
+        if (cleanClientId) {
+          if (existing.clientId && existing.clientId !== cleanClientId) {
+            this.clientIdToHumanId.delete(existing.clientId);
+          }
+          existing.clientId = cleanClientId;
+          this.clientIdToHumanId.set(cleanClientId, existing.id);
+        }
         existing.lastSeen = Date.now();
-        this.ensureHost();
         this.emitBroadcast();
         return existing;
       }
     }
 
-    const cleanName = String(name ?? '').trim().slice(0, 14);
+    // 2. 同一個瀏覽器（相同 clientId）重新進入：一律沿用原本那一位，絕不複製出分身！
+    if (cleanClientId && this.clientIdToHumanId.has(cleanClientId)) {
+      const existing = this.humans.get(this.clientIdToHumanId.get(cleanClientId));
+      if (existing) {
+        this.tokenToHumanId.delete(existing.token);
+        const freshToken = crypto.randomBytes(16).toString('hex');
+        existing.token = freshToken;
+        if (cleanName) existing.name = cleanName;
+        if (isHex(color)) existing.color = color;
+        existing.lastSeen = Date.now();
+        this.tokenToHumanId.set(freshToken, existing.id);
+        this.emitBroadcast();
+        return existing;
+      }
+    }
+
     if (!cleanName) fail('請輸入暱稱');
 
-    // 若有同名且目前「已離線」的玩家，直接接手原位置並換發新 token，避免重整產生分身
+    // 3. 若有同名且目前「已離線」的玩家，直接接手原位置並換發新 token
     for (const old of this.humans.values()) {
       if (!old.connected && old.name === cleanName) {
         this.tokenToHumanId.delete(old.token);
+        if (old.clientId) this.clientIdToHumanId.delete(old.clientId);
         const freshToken = crypto.randomBytes(16).toString('hex');
         old.token = freshToken;
+        old.clientId = cleanClientId || old.clientId || '';
+        if (old.clientId) this.clientIdToHumanId.set(old.clientId, old.id);
         if (isHex(color)) old.color = color;
-        old.connected = true;
-        old.offlineSince = null;
         old.lastSeen = Date.now();
         this.tokenToHumanId.set(freshToken, old.id);
-        this.ensureHost();
         this.emitBroadcast();
         return old;
       }
     }
 
-    // 避免兩位同時在線的真人撞名：若已存在在線同名玩家，自動加上編號（例如 小明(2)）
+    // 4. 避免兩位同時在線的不同真人撞名：若已存在在線同名玩家，自動加上編號（例如 小明(2)）
     let finalName = cleanName;
     const onlineNames = new Set([...this.humans.values()].filter(h => h.connected).map(h => h.name));
     if (onlineNames.has(finalName)) {
@@ -334,21 +356,26 @@ export class GameEngine extends EventEmitter {
       ? color
       : AVATAR_COLORS[this.humans.size % AVATAR_COLORS.length];
 
+    // 重要：剛透過 HTTP /api/join 建立時先標為 connected=false，等 WebSocket 實際連上才變 true，
+    // 徹底杜絕沒連上 WS 的幽靈玩家卡在在線名單！
     const player = {
       id,
       name: finalName,
       color: chosenColor,
       token: newToken,
-      connected: true,
-      offlineSince: null,
+      clientId: cleanClientId,
+      connected: false,
+      hasConnectedWs: false,
+      offlineSince: Date.now(),
       lastSeen: Date.now(),
-      isHost: this.humans.size === 0,
+      isHost: false,
       isAdmin: false,
       human: true,
     };
 
     this.humans.set(id, player);
     this.tokenToHumanId.set(newToken, id);
+    if (cleanClientId) this.clientIdToHumanId.set(cleanClientId, id);
     this.ensureHost();
 
     // 若比賽已經在進行中，中途加入的真人立即加入名單並可以猜題（確保不重複塞入同 ID）
@@ -585,6 +612,7 @@ export class GameEngine extends EventEmitter {
     const h = this.humans.get(playerId);
     if (!h) return;
     h.connected = connected;
+    if (connected) h.hasConnectedWs = true;
     h.offlineSince = connected ? null : Date.now();
     h.lastSeen = Date.now();
     this.ensureHost();
@@ -603,14 +631,24 @@ export class GameEngine extends EventEmitter {
     this.emitBroadcast();
   }
 
+  deleteHumanRecord(id) {
+    const h = this.humans.get(id);
+    if (!h) return;
+    this.tokenToHumanId.delete(h.token);
+    if (h.clientId && this.clientIdToHumanId.get(h.clientId) === id) {
+      this.clientIdToHumanId.delete(h.clientId);
+    }
+    this.humans.delete(id);
+  }
+
   pruneOfflineHumans(now = Date.now()) {
-    // 延長保留時間（大廳 60 秒、比賽中 5 分鐘），避免切分頁回來被清掉憑證而重連出分身
+    // 延長保留時間（大廳 60 秒、比賽中 5 分鐘）；但從未成功連上 WS 的幽靈請求 15 秒內即清除
     const maxOfflineMs = this.game ? 300_000 : 60_000;
     let changed = false;
     for (const [id, h] of this.humans.entries()) {
-      if (!h.connected && h.offlineSince && now - h.offlineSince > maxOfflineMs) {
-        this.tokenToHumanId.delete(h.token);
-        this.humans.delete(id);
+      const limit = h.hasConnectedWs ? maxOfflineMs : 15_000;
+      if (!h.connected && h.offlineSince && now - h.offlineSince > limit) {
+        this.deleteHumanRecord(id);
         if (this.game) {
           this.game.roster = this.game.roster.filter(p => p.id !== id);
         }
@@ -628,8 +666,7 @@ export class GameEngine extends EventEmitter {
   leaveHuman(playerId) {
     const h = this.humans.get(playerId);
     if (!h) return;
-    this.tokenToHumanId.delete(h.token);
-    this.humans.delete(playerId);
+    this.deleteHumanRecord(playerId);
     this.ensureHost();
 
     const onlineHumans = [...this.humans.values()].filter(x => x.connected).length;
@@ -693,8 +730,7 @@ export class GameEngine extends EventEmitter {
     if (this.humans.has(targetId)) {
       const h = this.humans.get(targetId);
       removedName = h.name;
-      this.tokenToHumanId.delete(h.token);
-      this.humans.delete(targetId);
+      this.deleteHumanRecord(targetId);
     } else if (this.externalAgents.has(targetId)) {
       const a = this.externalAgents.get(targetId);
       removedName = a.name;
@@ -798,8 +834,7 @@ export class GameEngine extends EventEmitter {
   purgeOfflineHumansNow() {
     for (const [id, h] of this.humans.entries()) {
       if (!h.connected) {
-        this.tokenToHumanId.delete(h.token);
-        this.humans.delete(id);
+        this.deleteHumanRecord(id);
       }
     }
     this.ensureHost();

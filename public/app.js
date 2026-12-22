@@ -53,6 +53,13 @@ const pctx = paper.getContext('2d', { willReadFrequently: true });
 let opSeq = 1;
 const nextOpId = () => `op_${Date.now().toString(36)}_${opSeq++}`;
 
+// 每台瀏覽器固定一組裝置 ID，避免重整／伺服器重啟後產生重複分身
+let CLIENT_ID = localStorage.getItem('draw_client_id');
+if (!CLIENT_ID) {
+  CLIENT_ID = `cid_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  localStorage.setItem('draw_client_id', CLIENT_ID);
+}
+
 const S = {
   token: localStorage.getItem('draw_token') || sessionStorage.getItem('draw_token') || '',
   you: null,
@@ -1431,14 +1438,17 @@ function connectWs() {
   });
 }
 
+let silentRejoinInFlight = false;
 async function trySilentRejoin(fallbackErr = '') {
+  if (silentRejoinInFlight) return;
   const savedName = (localStorage.getItem('draw_name') || '').trim();
   if (!savedName) return showJoinModal(fallbackErr);
+  silentRejoinInFlight = true;
   try {
     const res = await fetch('/api/join', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: savedName, color: selectedColor }),
+      body: JSON.stringify({ name: savedName, color: selectedColor, clientId: CLIENT_ID }),
     });
     if (!res.ok) return showJoinModal(fallbackErr);
     const data = await res.json();
@@ -1448,6 +1458,8 @@ async function trySilentRejoin(fallbackErr = '') {
     connectWs();
   } catch {
     showJoinModal(fallbackErr);
+  } finally {
+    silentRejoinInFlight = false;
   }
 }
 
@@ -1512,7 +1524,7 @@ $('#join-form').addEventListener('submit', async e => {
     const res = await fetch('/api/join', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name, color: selectedColor, passcode, token: S.token || undefined }),
+      body: JSON.stringify({ name, color: selectedColor, passcode, token: S.token || undefined, clientId: CLIENT_ID }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '加入失敗');
@@ -1545,11 +1557,19 @@ async function initLive() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         token: S.token,
+        clientId: CLIENT_ID,
         name: localStorage.getItem('draw_name') || '',
         color: selectedColor,
       }),
     });
     if (res.ok) {
+      const data = await res.json();
+      // 關鍵修正：若主機重啟後換發了新 token，必須寫回 S.token 與 localStorage 再連 WS！
+      if (data?.token) {
+        S.token = data.token;
+        localStorage.setItem('draw_token', data.token);
+        sessionStorage.setItem('draw_token', data.token);
+      }
       connectWs();
       return;
     }
