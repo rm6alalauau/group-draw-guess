@@ -80,7 +80,7 @@ export class GameEngine extends EventEmitter {
       customWords: [],
       roundSeconds: clamp(Number(process.env.ROUND_SECONDS) || 75, 30, 180),
       totalRounds: 0, // 0 代表自動依參賽人數 × 2
-      maxGuesses: Number(process.env.MAX_GUESSES ?? 5), // 0 代表不限次數
+      maxGuesses: 0, // 不限次數（聊天與猜題合一；AI Bot 內部仍有單輪上限防浪費額度）
       breakSeconds: clamp(Number(process.env.BREAK_SECONDS) || 8, 3, 20),
       readySeconds: clamp(Number(process.env.READY_SECONDS) || 4, 2, 10),
       chooseSeconds: clamp(Number(process.env.CHOOSE_SECONDS) || 15, 8, 30),
@@ -100,6 +100,8 @@ export class GameEngine extends EventEmitter {
     this.autoPaused = false;
     this.aiHalted = false; // 管理員緊急煞車：true 時完全停止所有 API AI 呼叫
     this.liveStroke = null; // 當輪真人正在畫但尚未放開的即時筆畫預覽
+    this.chatLog = []; // 整場持續保留的聊天與系統紀錄（換輪不清空）
+    this.chatSeq = 1;
     this.historyGames = this.scanRecentReplays();
   }
 
@@ -889,6 +891,7 @@ export class GameEngine extends EventEmitter {
     this.auto = null;
     this.autoPaused = false;
     this.liveStroke = null;
+    this.chatLog = [];
     this.saveGame();
 
     console.log(`[比賽] 新比賽 ${this.game.id}｜主題「${this.game.theme}」｜共 ${totalRounds} 輪｜選手 ${roster.map(p => p.name).join('、')}`);
@@ -1018,7 +1021,7 @@ export class GameEngine extends EventEmitter {
 
     this.game.usedWords.push(this.round.word);
     this.saveGame();
-    this.addEvent({ type: 'start', player: this.round.drawer });
+    this.addEvent({ type: 'start', player: this.round.drawer, roundNo: this.round.no });
 
     console.log(`[第 ${this.round.no} 輪] 正式開局！`);
     this.emitBroadcast();
@@ -1037,7 +1040,7 @@ export class GameEngine extends EventEmitter {
     this.liveStroke = null;
 
     const scores = this.roundScores();
-    this.addEvent({ type: 'end', reason, scores });
+    this.addEvent({ type: 'end', reason, scores, word: this.round.word, roundNo: this.round.no });
     for (const [id, v] of Object.entries(scores)) {
       this.game.totals[id] = (this.game.totals[id] || 0) + v;
     }
@@ -1099,10 +1102,28 @@ export class GameEngine extends EventEmitter {
     return s;
   }
 
+  appendChatLog(entry) {
+    const p = entry.player ? this.getPlayerById(entry.player) : null;
+    const item = {
+      ...entry,
+      logId: this.chatSeq++,
+      at: entry.at || Date.now(),
+      roundNo: entry.roundNo ?? this.round?.no ?? 0,
+      playerName: entry.playerName || p?.name || entry.player || '',
+      playerColor: entry.playerColor || p?.color || '#5b5bf0',
+    };
+    this.chatLog.push(item);
+    if (this.chatLog.length > 300) {
+      this.chatLog.splice(0, this.chatLog.length - 300);
+    }
+    return item;
+  }
+
   addEvent(e) {
     e.id = this.round.events.length + 1;
     e.at = Date.now();
     this.round.events.push(e);
+    this.appendChatLog(e);
     this.saveRound();
     return e;
   }
@@ -1138,8 +1159,8 @@ export class GameEngine extends EventEmitter {
     const limit = this.round.maxGuesses;
     if (limit > 0 && g.count >= limit) fail('本輪猜題次數已用完');
 
-    const text = String(rawText ?? '').trim().slice(0, 30);
-    if (!text) fail('請輸入答案');
+    const text = String(rawText ?? '').trim().slice(0, 80);
+    if (!text) fail('請輸入內容');
 
     g.count++;
     const left = limit > 0 ? limit - g.count : -1;
@@ -1178,7 +1199,7 @@ export class GameEngine extends EventEmitter {
     this.emitBroadcast();
 
     const msg = limit === 0
-      ? '不對喔，再試試看！'
+      ? ''
       : left > 0
         ? `不對喔，還剩 ${left} 次機會`
         : '不對喔，本輪猜題次數已用完';
@@ -1186,13 +1207,66 @@ export class GameEngine extends EventEmitter {
   }
 
   say(playerId, rawText) {
-    if (!this.round) fail('尚未開始回合');
     const text = String(rawText ?? '').trim().slice(0, 80);
     if (!text) fail('發言內容不能為空');
-    const shown = this.mask(text, playerId === this.round.drawer);
-    this.addEvent({ type: 'say', player: playerId, text: shown });
+    const shown = this.round ? this.mask(text, playerId === this.round.drawer) : text;
+    if (this.round) {
+      this.addEvent({ type: 'say', player: playerId, text: shown });
+    } else {
+      this.appendChatLog({ type: 'say', player: playerId, text: shown });
+    }
     this.emitBroadcast();
     return { ok: true, text: shown };
+  }
+
+  // 合併聊天與猜題：作畫期間未答對的猜手打字會自動判題（答對即加分，未答對則當一般聊天與氣泡發言）
+  chatOrGuess(playerId, rawText) {
+    const text = String(rawText ?? '').trim().slice(0, 80);
+    if (!text) fail('請輸入內容');
+
+    if (this.round && this.round.phase === 'drawing' && playerId !== this.round.drawer) {
+      if (!this.round.guesses[playerId]) {
+        this.round.guesses[playerId] = { count: 0, rank: 0 };
+      }
+      const g = this.round.guesses[playerId];
+      if (!g.rank) {
+        const normalizedInput = normalizeAnswer(text);
+        const candidates = [this.round.word, ...(this.round.alias || [])];
+        const isCorrect = Boolean(normalizedInput) && candidates.some(w => normalizeAnswer(w) === normalizedInput);
+        if (isCorrect) {
+          g.count++;
+          g.rank = Object.values(this.round.guesses).filter(x => x.rank).length + 1;
+          const points = GUESSER_POINTS[g.rank - 1] ?? 1;
+          this.addEvent({
+            type: 'correct',
+            player: playerId,
+            text,
+            rank: g.rank,
+            points,
+            drawerPoints: DRAWER_POINTS,
+          });
+          const activeGuessers = this.getMatchPlayers()
+            .filter(p => p.id !== this.round.drawer && (p.human ? p.connected : p.configured));
+          const allCorrect = activeGuessers.length > 0
+            && activeGuessers.every(p => this.round.guesses[p.id]?.rank > 0);
+          if (allCorrect) {
+            this.endRoundInternal('all', true);
+          } else {
+            this.emitBroadcast();
+          }
+          return { correct: true, rank: g.rank, points, message: `猜對了！第 ${g.rank} 位答對，+${points} 分` };
+        }
+        // 未猜中：直接當一般聊天送出（同時顯示頭像氣泡，且自動防劇透打碼）
+        g.count++;
+        const shown = this.mask(text, false);
+        this.addEvent({ type: 'say', player: playerId, text: shown });
+        this.emitBroadcast();
+        return { correct: false };
+      }
+    }
+
+    // 畫手、已答對者或非作畫階段（包含大廳）：直接聊天
+    return this.say(playerId, text);
   }
 
   // ===== 繪圖動作處理 =====
@@ -1396,6 +1470,7 @@ export class GameEngine extends EventEmitter {
           }
         : null,
       round: this.roundViewFor(viewerId),
+      chatLog: this.chatLog.map(e => (e.type === 'correct' ? { ...e, text: undefined } : e)),
       liveStroke: this.liveStroke,
       auto: this.auto,
       autoPaused: this.autoPaused,

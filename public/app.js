@@ -75,6 +75,7 @@ const S = {
   themes: [],
   game: null,
   round: null,
+  chatLog: [],
   auto: null,
   autoPaused: false,
   replays: [],
@@ -391,16 +392,6 @@ function playersHtml(r, ph, evs, total, delta) {
       status = `<span class="tag drawer">${icon('pen')}畫手</span>`;
     } else if (correct) {
       status = `<span class="tag ok">${icon('check')}第 ${correct.rank} 名</span>`;
-    } else if (r && ph !== 'ready') {
-      const limit = r.maxGuesses;
-      if (limit > 0 && limit <= 6) {
-        const slots = Array.from({ length: limit }, (_, i) => (i < misses ? icon('x') : '<i></i>'));
-        status = `<span class="dots" title="剩餘 ${Math.max(0, limit - misses)} 次機會">${slots.join('')}</span>`;
-      } else if (limit === 0) {
-        status = `<span class="tag off">已猜 ${misses} 次</span>`;
-      } else {
-        status = `<span class="tag off">剩 ${Math.max(0, limit - misses)} 次</span>`;
-      }
     } else if (!p.human) {
       const badge = p.externalAgent ? '外部 AI' : p.provider === 'gemini' ? 'Gemini' : 'OpenAI';
       status = `<span class="tag off">${badge}</span>`;
@@ -461,19 +452,21 @@ function updateSpeech(evs, t) {
 }
 
 function feedHtml(r, e) {
-  const p = S.byId[e.player] || { name: e.player, color: '#5b5bf0' };
+  const p = S.byId[e.player] || { name: e.playerName || e.player, color: e.playerColor || '#5b5bf0' };
   const msg = (cls, tag, text) => `<div class="msg ${cls}" style="--c:${p.color}">
     <div class="mava" aria-hidden="true">${avatarText(p)}</div>
     <div class="mbody"><div class="mname">${esc(p.name)}${tag}</div><div class="mtext">${esc(text)}</div></div>
   </div>`;
+  const rNo = e.roundNo || r?.no || '';
   switch (e.type) {
-    case 'start': return `<div class="sys">第 ${r.no} 輪開始 · <b>${esc(p.name)}</b> 作畫</div>`;
+    case 'start': return `<div class="sys">第 ${rNo} 輪開始 · <b>${esc(p.name)}</b> 作畫</div>`;
     case 'say': return msg('', '', e.text);
-    case 'guess': return msg('guess', `<span class="mini miss">${icon('x')}猜錯</span>`, e.text);
+    case 'guess': return msg('guess', '', e.text);
     case 'correct': return `<div class="sys ok">${icon('check')} ${esc(p.name)} 猜對了！+${e.points} 分</div>`;
     case 'end': {
       const reason = { all: '全員猜對', time: '時間到', host: '房主結束' }[e.reason] || '本輪結束';
-      return `<div class="sys">${reason} · 答案是 <b>${esc(r.word)}</b></div>`;
+      const ans = e.word || r?.word || '';
+      return `<div class="sys">${reason} · 答案是 <b>${esc(ans)}</b></div>`;
     }
     default: return '';
   }
@@ -547,7 +540,7 @@ function buildLobbyOverlayHtml() {
         <div class="lobby-block"><label class="lbl">題庫主題</label><div><b>${esc(chosenName)}</b></div></div>
         <div class="lobby-block"><label class="lbl">AI 參賽選手</label><div><b>${esc(botNames)}</b></div></div>
         <div class="lobby-block"><label class="lbl">每輪作畫時間</label><div><b>${st.roundSeconds} 秒</b></div></div>
-        <div class="lobby-block"><label class="lbl">猜題次數限制</label><div><b>${st.maxGuesses === 0 ? '不限次數' : `每輪 ${st.maxGuesses} 次`}</b></div></div>
+        <div class="lobby-block"><label class="lbl">作答方式</label><div><b>聊天即猜題（不限次數）</b></div></div>
       </div>
     </div>`;
   }
@@ -588,21 +581,11 @@ function buildLobbyOverlayHtml() {
       </div>
     </div>
 
-    <div class="lobby-grid">
-      <div class="lobby-block">
-        <label class="lbl">每輪作畫秒數</label>
-        <select id="lobby-seconds">
-          ${[45, 60, 75, 90, 120].map(sec => `<option value="${sec}" ${st.roundSeconds === sec ? 'selected' : ''}>${sec} 秒</option>`).join('')}
-        </select>
-      </div>
-      <div class="lobby-block">
-        <label class="lbl">每人每輪猜題次數</label>
-        <select id="lobby-guesses">
-          <option value="3" ${st.maxGuesses === 3 ? 'selected' : ''}>3 次（刺激模式）</option>
-          <option value="5" ${st.maxGuesses === 5 ? 'selected' : ''}>5 次（預設）</option>
-          <option value="0" ${st.maxGuesses === 0 ? 'selected' : ''}>不限次數（Gartic 風格）</option>
-        </select>
-      </div>
+    <div class="lobby-block">
+      <label class="lbl">每輪作畫秒數</label>
+      <select id="lobby-seconds">
+        ${[45, 60, 75, 90, 120].map(sec => `<option value="${sec}" ${st.roundSeconds === sec ? 'selected' : ''}>${sec} 秒</option>`).join('')}
+      </select>
     </div>
 
     <div class="lobby-block">
@@ -732,30 +715,20 @@ function updateChatInput() {
     $('#chat-form').classList.add('hidden');
     return;
   }
-  const guessing = S.chatMode === 'guess';
-  const guessable = canGuess();
-  for (const btn of document.querySelectorAll('#mode button')) {
-    const on = btn.dataset.mode === S.chatMode;
-    btn.classList.toggle('on', on);
-  }
   const input = $('#chat-input');
   const submit = $('#input-row button');
-  submit.disabled = guessing ? !guessable : !S.round;
+  submit.disabled = !S.connected;
 
   if (!S.round) {
-    input.placeholder = '遊戲開始後即可在這裡猜題與聊天';
-  } else if (!guessing) {
-    input.placeholder = '跟大家聊兩句…（不會消耗猜題次數）';
-  } else if (guessable) {
-    const g = S.round.guesses?.[S.you];
-    const limit = S.round.maxGuesses;
-    input.placeholder = limit === 0
-      ? '輸入繁體中文答案…'
-      : `輸入繁體中文答案（剩 ${Math.max(0, limit - (g?.count || 0))} 次）`;
+    input.placeholder = '在大廳直接跟大家聊天…';
+  } else if (S.round.phase !== 'drawing') {
+    input.placeholder = '跟大家聊聊…';
   } else if (S.round.drawer === S.you) {
-    input.placeholder = '你是畫手，請切換到「聊天」發言';
+    input.placeholder = '跟大家聊聊…（輸入答案會自動打碼）';
+  } else if (canGuess()) {
+    input.placeholder = '直接輸入繁體中文猜題或聊天…';
   } else {
-    input.placeholder = '目前無法猜題（可切換「聊天」發言）';
+    input.placeholder = '已猜對！繼續聊天互動…';
   }
 }
 
@@ -864,7 +837,7 @@ function updateUI() {
 
   setEl('#word', wordHtml(r, ph), true);
   setEl('#players', playersHtml(r, ph, evs, total, delta), true);
-  updateSpeech(evs, t);
+  updateSpeech(REPLAY_URL ? evs : S.chatLog, t);
 
   const overlayEl = $('#overlay');
   overlayEl.className = ph === 'drawing' ? '' : `show ${ph}`;
@@ -902,10 +875,14 @@ function updateUI() {
     setEl('#overlay', overlayHtml(r, ph, total, delta), true);
   }
 
-  const fSig = `${roundKey()}|${evs.length}|${ph}`;
+  const chatItems = REPLAY_URL ? evs : S.chatLog;
+  const lastLogId = chatItems.at(-1)?.logId || chatItems.at(-1)?.id || 0;
+  const fSig = `${REPLAY_URL ? roundKey() : S.game?.id || 'lobby'}|${chatItems.length}|${lastLogId}`;
   if (fSig !== feedSig) {
     feedSig = fSig;
-    $('#feed').innerHTML = r ? evs.map(e => feedHtml(r, e)).join('') : '<div class="sys">歡迎來到群組你畫我猜！</div>';
+    $('#feed').innerHTML = chatItems.length
+      ? chatItems.map(e => feedHtml(r, e)).join('')
+      : '<div class="sys">歡迎來到群組你畫我猜！直接打字即可聊天與猜題</div>';
     $('#feed').scrollTop = 1e9;
   }
 
@@ -1134,24 +1111,14 @@ $('#overlay').addEventListener('change', e => {
   }
 });
 
-// ===== 聊天與猜詞表單 =====
-$('#mode').addEventListener('click', e => {
-  const b = e.target.closest('[data-mode]');
-  if (!b) return;
-  S.chatMode = b.dataset.mode;
-  updateChatInput();
-  $('#chat-input').focus();
-});
-
+// ===== 合併聊天與猜詞表單 =====
 $('#chat-form').addEventListener('submit', e => {
   e.preventDefault();
   const input = $('#chat-input');
   const text = input.value.trim();
-  if (!text || !S.round) return;
-  const guessing = S.chatMode === 'guess';
-  if (guessing && !canGuess()) return;
+  if (!text || !S.connected) return;
   input.value = '';
-  sendWs({ type: guessing ? 'guess' : 'say', text });
+  sendWs({ type: 'chat', text });
 });
 
 // ===== 抽屜與手機分頁 =====
@@ -1323,6 +1290,7 @@ function connectWs() {
       S.byId = Object.fromEntries(S.players.map(p => [p.id, p]));
       S.game = d.game;
       S.round = d.round;
+      S.chatLog = d.chatLog || [];
       S.remoteLiveStroke = d.liveStroke || null;
       S.auto = d.auto;
       S.autoPaused = d.autoPaused;

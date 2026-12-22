@@ -475,13 +475,22 @@ wss.on('connection', (ws, req) => {
         case 'live_stroke':
           engine.updateLiveStroke(playerId, msg.stroke);
           break;
+        case 'chat': {
+          const res = engine.chatOrGuess(playerId, msg.text);
+          if (res?.correct && res.message) {
+            sendWs(ws, { type: 'toast', level: 'ok', message: res.message });
+          }
+          break;
+        }
         case 'guess': {
           const res = engine.guess(playerId, msg.text);
-          sendWs(ws, {
-            type: 'toast',
-            level: res.correct ? 'ok' : '',
-            message: res.message,
-          });
+          if (res?.message) {
+            sendWs(ws, {
+              type: 'toast',
+              level: res.correct ? 'ok' : '',
+              message: res.message,
+            });
+          }
           break;
         }
         case 'say':
