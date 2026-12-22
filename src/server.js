@@ -240,7 +240,20 @@ const server = http.createServer(async (req, res) => {
       const token = url.searchParams.get('token');
       const human = engine.authHumanToken(token);
       if (!human) return sendJson(res, { error: '請先加入房間' }, 401);
+      // HTTP 備援輪詢也視為在線呼吸，確保無 WS 環境下同樣有房主與在線狀態
+      if (!human.connected) engine.setHumanConnected(human.id, true);
+      human.lastSeen = Date.now();
       return sendJson(res, engine.stateForClient(human.id));
+    }
+
+    if (url.pathname === '/api/action' && req.method === 'POST') {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      const human = engine.authHumanToken(body.token || url.searchParams.get('token'));
+      if (!human) return sendJson(res, { error: '請先加入房間' }, 401);
+      if (!human.connected) engine.setHumanConnected(human.id, true);
+      human.lastSeen = Date.now();
+      const result = dispatchPlayerCommand(human.id, body, null);
+      return sendJson(res, { ok: true, ...result, state: engine.stateForClient(human.id) });
     }
 
     if (url.pathname === '/api/canvas.png' && req.method === 'GET') {
@@ -410,32 +423,163 @@ engine.on('kicked', ({ targetId }) => {
   socketsByPlayer.delete(targetId);
 });
 
+// 統一指令分派（同時給 WebSocket 與 HTTP /api/action 備援共用）
+function dispatchPlayerCommand(playerId, msg, ws) {
+  let toastPayload = null;
+  const replyToast = (level, message) => {
+    toastPayload = { level, message };
+    if (ws) sendWs(ws, { type: 'toast', level, message });
+  };
+
+  switch (msg.type) {
+    case 'ping':
+      if (ws) sendWs(ws, { type: 'pong', serverNow: Date.now() });
+      return { serverNow: Date.now() };
+    case 'sync':
+      if (ws) sendWs(ws, { type: 'state', data: engine.stateForClient(playerId) });
+      return {};
+    case 'update_settings':
+      engine.updateSettings(playerId, msg.settings || {});
+      return {};
+    case 'add_bot': {
+      const added = engine.addBot(playerId, { provider: msg.provider, model: msg.model });
+      replyToast('ok', `已加入 AI 模型：${added.name}`);
+      return { toast: toastPayload };
+    }
+    case 'remove_bot':
+      engine.removeBot(playerId, msg.botId);
+      replyToast('', '已移除該 AI 模型');
+      return { toast: toastPayload };
+    case 'admin_claim_host':
+      engine.adminClaimHost(playerId);
+      replyToast('ok', '已接管房主權限');
+      return { toast: toastPayload };
+    case 'admin_halt_ai':
+      engine.adminSetAiHalted(playerId, Boolean(msg.halted));
+      replyToast(msg.halted ? 'err' : 'ok', msg.halted ? '已緊急停止所有 AI 並暫停自動流程' : '已解除 AI 煞車');
+      return { toast: toastPayload };
+    case 'admin_clear_bots':
+      engine.adminClearBots(playerId);
+      replyToast('ok', '已移除所有 API AI 模型');
+      return { toast: toastPayload };
+    case 'admin_reset_lobby':
+      engine.adminResetLobby(playerId);
+      replyToast('ok', '已強制結束並重置大廳');
+      return { toast: toastPayload };
+    case 'admin_shutdown':
+      engine.assertAdmin(playerId);
+      botRunner.stopAll();
+      for (const set of socketsByPlayer.values()) {
+        for (const client of set) {
+          sendWs(client, { type: 'toast', level: 'err', message: '管理員已關閉伺服器' });
+        }
+      }
+      console.log('[管理員] 收到安全關閉伺服器指令，正在結束程式…');
+      setTimeout(() => {
+        server.close(() => process.exit(0));
+        process.exit(0);
+      }, 300);
+      return { toast: { level: 'err', message: '管理員已關閉伺服器' } };
+    case 'start_match':
+      engine.startMatch(playerId);
+      return {};
+    case 'return_lobby':
+      engine.returnToLobby(playerId);
+      return {};
+    case 'new_round':
+      engine.newRound(playerId, msg.drawer || undefined);
+      return {};
+    case 'force_start':
+      engine.forceStartRound(playerId);
+      return {};
+    case 'end_round':
+      engine.endRound(playerId);
+      return {};
+    case 'toggle_auto':
+      engine.toggleAutoPause(playerId, msg.paused);
+      return {};
+    case 'transfer_host':
+      engine.transferHost(playerId, msg.targetId);
+      return {};
+    case 'kick_player': {
+      const kicked = engine.kickPlayer(playerId, msg.targetId);
+      replyToast('ok', `已將「${kicked.name}」移出房間`);
+      return { toast: toastPayload };
+    }
+    case 'choose_word':
+      engine.chooseWord(playerId, msg.word);
+      return {};
+    case 'draw':
+      engine.draw(playerId, msg.actions);
+      return {};
+    case 'live_stroke':
+      engine.updateLiveStroke(playerId, msg.stroke);
+      return {};
+    case 'chat': {
+      const res = engine.chatOrGuess(playerId, msg.text);
+      if (res?.correct && res.message) {
+        replyToast('ok', res.message);
+      } else if (res?.close) {
+        replyToast('warn', '很接近了！再調整一下字詞～');
+      }
+      return { toast: toastPayload };
+    }
+    case 'guess': {
+      const res = engine.guess(playerId, msg.text);
+      if (res?.message) {
+        replyToast(res.correct ? 'ok' : '', res.message);
+      }
+      return { toast: toastPayload };
+    }
+    case 'say':
+      engine.say(playerId, msg.text);
+      return {};
+    case 'leave':
+      engine.leaveHuman(playerId);
+      if (ws) ws.close(1000, 'Left');
+      return {};
+    default: {
+      const err = new Error('不支援的操作指令');
+      err.status = 400;
+      throw err;
+    }
+  }
+}
+
 wss.on('connection', (ws, req) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  const token = url.searchParams.get('token');
-  const human = engine.authHumanToken(token);
-  if (!human) {
-    sendWs(ws, { type: 'error', message: '連線憑證已過期，正在重新連線', code: 'UNAUTHORIZED' });
-    setTimeout(() => { try { ws.close(4001, 'Unauthorized'); } catch { /* ignore */ } }, 50);
-    return;
-  }
+  let playerId = null;
 
-  const playerId = human.id;
-  // 同一玩家重整或新分頁連入時，立刻關閉該帳號殘留的舊連線，不留殭屍連線！
-  const existingSet = socketsByPlayer.get(playerId);
-  if (existingSet && existingSet.size > 0) {
-    for (const oldWs of existingSet) {
-      try {
-        sendWs(oldWs, { type: 'error', code: 'REPLACED', message: '偵測到你在新視窗重新連線，已切換至最新連線' });
-        setTimeout(() => { try { oldWs.close(4003, 'Replaced'); } catch { /* ignore */ } }, 50);
-      } catch { /* ignore */ }
+  const bindPlayer = token => {
+    const human = engine.authHumanToken(token);
+    if (!human) return false;
+    playerId = human.id;
+    const existingSet = socketsByPlayer.get(playerId);
+    if (existingSet && existingSet.size > 0) {
+      for (const oldWs of existingSet) {
+        if (oldWs === ws) continue;
+        try {
+          sendWs(oldWs, { type: 'error', code: 'REPLACED', message: '偵測到你在新視窗重新連線，已切換至最新連線' });
+          setTimeout(() => { try { oldWs.close(4003, 'Replaced'); } catch { /* ignore */ } }, 50);
+        } catch { /* ignore */ }
+      }
+      existingSet.clear();
     }
-    existingSet.clear();
+    if (!socketsByPlayer.has(playerId)) socketsByPlayer.set(playerId, new Set());
+    socketsByPlayer.get(playerId).add(ws);
+    engine.setHumanConnected(playerId, true);
+    return true;
+  };
+
+  // 支援兩種 WS 認證：URL ?token= 或連線後首包 { type: 'auth', token }（相容會吃掉 query string 的反向代理！）
+  const queryToken = url.searchParams.get('token');
+  if (queryToken) {
+    if (!bindPlayer(queryToken)) {
+      sendWs(ws, { type: 'error', message: '連線憑證已過期，正在重新連線', code: 'UNAUTHORIZED' });
+      setTimeout(() => { try { ws.close(4001, 'Unauthorized'); } catch { /* ignore */ } }, 50);
+      return;
+    }
   }
-  if (!socketsByPlayer.has(playerId)) socketsByPlayer.set(playerId, new Set());
-  socketsByPlayer.get(playerId).add(ws);
-  // setHumanConnected 內部會呼叫 emitBroadcast()，已會將最新 state 推給含此連線在內的所有玩家
-  engine.setHumanConnected(playerId, true);
 
   ws.lastHeartbeat = Date.now();
   ws.on('pong', () => { ws.lastHeartbeat = Date.now(); });
@@ -449,127 +593,33 @@ wss.on('connection', (ws, req) => {
       return sendWs(ws, { type: 'toast', level: 'err', message: '訊息格式錯誤' });
     }
 
-    try {
-      switch (msg.type) {
-        case 'ping':
-          sendWs(ws, { type: 'pong', serverNow: Date.now() });
-          break;
-        case 'sync':
-          sendWs(ws, { type: 'state', data: engine.stateForClient(playerId) });
-          break;
-        case 'update_settings':
-          engine.updateSettings(playerId, msg.settings || {});
-          break;
-        case 'add_bot': {
-          const added = engine.addBot(playerId, { provider: msg.provider, model: msg.model });
-          sendWs(ws, { type: 'toast', level: 'ok', message: `已加入 AI 模型：${added.name}` });
-          break;
+    if (msg.type === 'auth') {
+      if (!playerId) {
+        if (!bindPlayer(msg.token)) {
+          sendWs(ws, { type: 'error', message: '連線憑證已過期，正在重新連線', code: 'UNAUTHORIZED' });
+          setTimeout(() => { try { ws.close(4001, 'Unauthorized'); } catch { /* ignore */ } }, 50);
+          return;
         }
-        case 'remove_bot':
-          engine.removeBot(playerId, msg.botId);
-          sendWs(ws, { type: 'toast', level: '', message: '已移除該 AI 模型' });
-          break;
-        case 'admin_claim_host':
-          engine.adminClaimHost(playerId);
-          sendWs(ws, { type: 'toast', level: 'ok', message: '已接管房主權限' });
-          break;
-        case 'admin_halt_ai':
-          engine.adminSetAiHalted(playerId, Boolean(msg.halted));
-          sendWs(ws, { type: 'toast', level: msg.halted ? 'err' : 'ok', message: msg.halted ? '已緊急停止所有 AI 並暫停自動流程' : '已解除 AI 煞車' });
-          break;
-        case 'admin_clear_bots':
-          engine.adminClearBots(playerId);
-          sendWs(ws, { type: 'toast', level: 'ok', message: '已移除所有 API AI 模型' });
-          break;
-        case 'admin_reset_lobby':
-          engine.adminResetLobby(playerId);
-          sendWs(ws, { type: 'toast', level: 'ok', message: '已強制結束並重置大廳' });
-          break;
-        case 'admin_shutdown':
-          engine.assertAdmin(playerId);
-          botRunner.stopAll();
-          for (const set of socketsByPlayer.values()) {
-            for (const client of set) {
-              sendWs(client, { type: 'toast', level: 'err', message: '管理員已關閉伺服器' });
-            }
-          }
-          console.log('[管理員] 收到安全關閉伺服器指令，正在結束程式…');
-          setTimeout(() => {
-            server.close(() => process.exit(0));
-            process.exit(0);
-          }, 300);
-          break;
-        case 'start_match':
-          engine.startMatch(playerId);
-          break;
-        case 'return_lobby':
-          engine.returnToLobby(playerId);
-          break;
-        case 'new_round':
-          engine.newRound(playerId, msg.drawer || undefined);
-          break;
-        case 'force_start':
-          engine.forceStartRound(playerId);
-          break;
-        case 'end_round':
-          engine.endRound(playerId);
-          break;
-        case 'toggle_auto':
-          engine.toggleAutoPause(playerId, msg.paused);
-          break;
-        case 'transfer_host':
-          engine.transferHost(playerId, msg.targetId);
-          break;
-        case 'kick_player': {
-          const kicked = engine.kickPlayer(playerId, msg.targetId);
-          sendWs(ws, { type: 'toast', level: 'ok', message: `已將「${kicked.name}」移出房間` });
-          break;
-        }
-        case 'choose_word':
-          engine.chooseWord(playerId, msg.word);
-          break;
-        case 'draw':
-          engine.draw(playerId, msg.actions);
-          break;
-        case 'live_stroke':
-          engine.updateLiveStroke(playerId, msg.stroke);
-          break;
-        case 'chat': {
-          const res = engine.chatOrGuess(playerId, msg.text);
-          if (res?.correct && res.message) {
-            sendWs(ws, { type: 'toast', level: 'ok', message: res.message });
-          } else if (res?.close) {
-            sendWs(ws, { type: 'toast', level: 'warn', message: '很接近了！再調整一下字詞～' });
-          }
-          break;
-        }
-        case 'guess': {
-          const res = engine.guess(playerId, msg.text);
-          if (res?.message) {
-            sendWs(ws, {
-              type: 'toast',
-              level: res.correct ? 'ok' : '',
-              message: res.message,
-            });
-          }
-          break;
-        }
-        case 'say':
-          engine.say(playerId, msg.text);
-          break;
-        case 'leave':
-          engine.leaveHuman(playerId);
-          ws.close(1000, 'Left');
-          break;
-        default:
-          sendWs(ws, { type: 'toast', level: 'err', message: '不支援的操作指令' });
       }
+      sendWs(ws, { type: 'state', data: engine.stateForClient(playerId) });
+      return;
+    }
+
+    if (!playerId) {
+      sendWs(ws, { type: 'error', message: '尚未認證連線，請重新連線', code: 'UNAUTHORIZED' });
+      setTimeout(() => { try { ws.close(4001, 'Unauthorized'); } catch { /* ignore */ } }, 50);
+      return;
+    }
+
+    try {
+      dispatchPlayerCommand(playerId, msg, ws);
     } catch (err) {
       sendWs(ws, { type: 'toast', level: 'err', message: err.message || '操作失敗' });
     }
   });
 
   ws.on('close', () => {
+    if (!playerId) return;
     const set = socketsByPlayer.get(playerId);
     if (set) {
       set.delete(ws);
@@ -584,7 +634,7 @@ wss.on('connection', (ws, req) => {
 // 100ms 遊戲倒數與自動流程
 setInterval(() => engine.tick(), 100);
 
-// WebSocket 呼吸心跳巡檢（每 15 秒送原生 ping；瀏覽器背景分頁會自動回 pong，超過 40 秒完全失聯才判定斷線）
+// WebSocket 呼吸心跳巡檢＋HTTP 備援連線逾時檢查
 setInterval(() => {
   const now = Date.now();
   for (const ws of wss.clients) {
@@ -593,6 +643,12 @@ setInterval(() => {
       continue;
     }
     try { ws.ping(); } catch { /* ignore */ }
+  }
+  for (const h of engine.humans.values()) {
+    const hasWs = (socketsByPlayer.get(h.id)?.size || 0) > 0;
+    if (h.connected && !hasWs && now - (h.lastSeen || 0) > 35_000) {
+      engine.setHumanConnected(h.id, false);
+    }
   }
 }, 15_000);
 

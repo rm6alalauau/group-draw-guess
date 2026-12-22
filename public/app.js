@@ -69,6 +69,7 @@ const S = {
   aiHalted: false,
   ws: null,
   connected: false,
+  httpFallback: false, // 當環境代理擋掉 WebSocket 時自動啟用 HTTP 相容模式
   offset: 0,
   t0: 0,
 
@@ -125,12 +126,39 @@ function sendWs(payload, { silent = false } = {}) {
     return true;
   }
   const quiet = silent || payload?.type === 'ping' || payload?.type === 'live_stroke';
-  if (!quiet) {
-    toast('連線重連中，請稍候再點一次…', 'warn');
-    if (S.token) connectWs();
-    else trySilentRejoin('');
+  if (quiet) return false;
+  // 若 WebSocket 無法連通，直接改走 HTTP /api/action 備援送出指令，絕不讓任何按鈕失靈！
+  if (S.token) {
+    sendActionHttp(payload);
+    return true;
   }
+  toast('連線重連中，請稍候再試…', 'warn');
+  trySilentRejoin('');
   return false;
+}
+
+async function sendActionHttp(payload) {
+  if (!S.token) return;
+  try {
+    const res = await fetch('/api/action', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...payload, token: S.token }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      trySilentRejoin('');
+      return;
+    }
+    if (!res.ok) {
+      toast(data.error || '操作失敗', 'err');
+      return;
+    }
+    if (data.toast?.message) toast(data.toast.message, data.toast.level || '');
+    if (data.state) applyServerState(data.state);
+  } catch {
+    toast('網路連線不穩定，請稍候再試', 'err');
+  }
 }
 
 // ===== 零依賴 Web Audio API 輕量遊戲音效 =====
@@ -1369,11 +1397,42 @@ function applyServerState(d) {
   updateUI();
 }
 
+let httpPollTimer = null;
+function startHttpFallbackPolling() {
+  if (httpPollTimer || REPLAY_URL) return;
+  S.httpFallback = true;
+  S.connected = true;
+  fetchRoomStateFallback();
+  httpPollTimer = setInterval(() => {
+    if (!S.token || document.visibilityState === 'hidden') return;
+    if (S.ws && S.ws.readyState === WebSocket.OPEN) {
+      stopHttpFallbackPolling();
+      return;
+    }
+    fetchRoomStateFallback();
+  }, 600);
+}
+function stopHttpFallbackPolling() {
+  if (httpPollTimer) {
+    clearInterval(httpPollTimer);
+    httpPollTimer = null;
+  }
+  S.httpFallback = false;
+}
+
 async function fetchRoomStateFallback() {
   if (!S.token) return;
   try {
     const res = await fetch(`/api/room-state?token=${encodeURIComponent(S.token)}`);
-    if (res.ok) applyServerState(await res.json());
+    if (res.status === 401) {
+      stopHttpFallbackPolling();
+      trySilentRejoin('');
+      return;
+    }
+    if (res.ok) {
+      S.connected = true;
+      applyServerState(await res.json());
+    }
   } catch { /* ignore */ }
 }
 
@@ -1383,9 +1442,17 @@ function connectWs() {
     try { S.ws.close(1000, 'Reconnect'); } catch { /* ignore */ }
   }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  // 先不帶 query 或帶 query 皆可；連線成功後立刻送 { type: 'auth', token } 確保就算代理吃掉 query 也能認證成功！
   const ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(S.token)}`);
   S.ws = ws;
   let gotWsState = false;
+
+  // 若 2.5 秒內 WS 無法開啟或收不到狀態，自動無縫啟用 HTTP 相容備援（手機／嚴格代理照樣 100% 可玩）
+  const fallbackTimer = setTimeout(() => {
+    if (S.ws === ws && (!gotWsState || ws.readyState !== WebSocket.OPEN)) {
+      startHttpFallbackPolling();
+    }
+  }, 2500);
 
   ws.addEventListener('open', () => {
     if (S.ws !== ws) return;
@@ -1393,14 +1460,8 @@ function connectWs() {
     awaitingPongSince = 0;
     clearTimeout(reconnectTimer);
     stopHeartbeat();
-    // 連線建立後主動發一次 sync，避免部分代理吃掉 101 升級瞬間的伺服器首包
-    sendWs({ type: 'sync' }, { silent: true });
-    setTimeout(() => {
-      if (S.ws === ws && !gotWsState && ws.readyState === WebSocket.OPEN) {
-        sendWs({ type: 'sync' }, { silent: true });
-        fetchRoomStateFallback();
-      }
-    }, 1800);
+    // 連線後立刻送帶內認證與同步，相容任何會剝除 query string 的代理
+    ws.send(JSON.stringify({ type: 'auth', token: S.token }));
 
     // 僅在前台分頁時送應用層 ping；切到背景時交由瀏覽器底層自動回覆伺服器原生 WS ping，絕不誤殺連線！
     heartbeatTimer = setInterval(() => {
@@ -1432,6 +1493,8 @@ function connectWs() {
 
     if (msg.type === 'state') {
       gotWsState = true;
+      clearTimeout(fallbackTimer);
+      stopHttpFallbackPolling();
       applyServerState(msg.data);
     } else if (msg.type === 'actions') {
       if (S.round && Array.isArray(msg.actions)) {
@@ -1472,10 +1535,11 @@ function connectWs() {
   ws.addEventListener('close', ev => {
     // 重要：若這已經是過期的舊連線（已被新連線取代），絕不可影響新連線的狀態與心跳！
     if (S.ws !== ws) return;
-    S.connected = false;
+    clearTimeout(fallbackTimer);
     stopHeartbeat();
     if (ev.code === 4001) {
-      // iOS Safari 常會吞掉關閉前的 JSON 訊息直接收到 4001：在此直接自動靜默重連
+      S.connected = false;
+      stopHttpFallbackPolling();
       localStorage.removeItem('draw_token');
       sessionStorage.removeItem('draw_token');
       S.token = '';
@@ -1483,15 +1547,22 @@ function connectWs() {
       return;
     }
     if (ev.code === 4002) {
+      S.connected = false;
+      stopHttpFallbackPolling();
       localStorage.removeItem('draw_token');
       sessionStorage.removeItem('draw_token');
       S.token = '';
       showJoinModal('你已被管理員移出房間');
       return;
     }
-    if ([1000, 1001, 4003].includes(ev.code)) return;
+    if ([1000, 1001, 4003].includes(ev.code)) {
+      S.connected = false;
+      return;
+    }
+    // WS 非正常中斷（例如手機代理擋 WS）：立即啟用 HTTP 備援不中斷操作，背景每 6 秒嘗試切回 WS
+    startHttpFallbackPolling();
     clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connectWs, 1500);
+    reconnectTimer = setTimeout(connectWs, 6000);
   });
 }
 

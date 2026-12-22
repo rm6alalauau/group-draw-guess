@@ -307,18 +307,14 @@ export class GameEngine extends EventEmitter {
       }
     }
 
-    // 2. 同一個瀏覽器（相同 clientId）重新進入：一律沿用原本那一位，絕不複製出分身！
+    // 2. 同一個瀏覽器（相同 clientId）重新進入：一律沿用原本那一位與原本 token，避免並行請求互相失效！
     if (cleanClientId && this.clientIdToHumanId.has(cleanClientId)) {
       const existing = this.humans.get(this.clientIdToHumanId.get(cleanClientId));
       if (existing) {
-        this.tokenToHumanId.delete(existing.token);
-        const freshToken = crypto.randomBytes(16).toString('hex');
-        existing.token = freshToken;
         if (cleanName) existing.name = cleanName;
         if (isHex(color)) existing.color = color;
         existing.lastSeen = Date.now();
         if (!existing.connected) existing.offlineSince = Date.now();
-        this.tokenToHumanId.set(freshToken, existing.id);
         this.emitBroadcast();
         return existing;
       }
@@ -326,19 +322,17 @@ export class GameEngine extends EventEmitter {
 
     if (!cleanName) fail('請輸入暱稱');
 
-    // 3. 若有同名且目前「已離線」的玩家，直接接手原位置並換發新 token
+    // 3. 若有同名且目前「已離線」的玩家，直接接手原位置（保留原本 token 與紀錄）
     for (const old of this.humans.values()) {
       if (!old.connected && old.name === cleanName) {
-        this.tokenToHumanId.delete(old.token);
-        if (old.clientId) this.clientIdToHumanId.delete(old.clientId);
-        const freshToken = crypto.randomBytes(16).toString('hex');
-        old.token = freshToken;
+        if (old.clientId && old.clientId !== cleanClientId) {
+          this.clientIdToHumanId.delete(old.clientId);
+        }
         old.clientId = cleanClientId || old.clientId || '';
         if (old.clientId) this.clientIdToHumanId.set(old.clientId, old.id);
         if (isHex(color)) old.color = color;
         old.lastSeen = Date.now();
         old.offlineSince = Date.now();
-        this.tokenToHumanId.set(freshToken, old.id);
         this.emitBroadcast();
         return old;
       }
