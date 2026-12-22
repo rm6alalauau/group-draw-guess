@@ -68,6 +68,8 @@ const S = {
   adminPasswordEnabled: false,
   aiHalted: false,
   ws: null,
+  wsReady: false, // 必須實際收到伺服器的 state／pong 才視為 WS 真實可用（防止代理假連線吃掉按鈕事件）
+  intentionalLeave: false,
   connected: false,
   httpFallback: false, // 當環境代理擋掉 WebSocket 時自動啟用 HTTP 相容模式
   offset: 0,
@@ -121,13 +123,14 @@ function toast(msg, cls = '') {
 }
 
 function sendWs(payload, { silent = false } = {}) {
-  if (S.ws && S.ws.readyState === WebSocket.OPEN) {
+  // 只有在 WebSocket 已實際完成認證（S.wsReady === true）時才走 WS；否則一律立即走 HTTP /api/action 備援！
+  if (S.ws && S.ws.readyState === WebSocket.OPEN && S.wsReady) {
     S.ws.send(JSON.stringify(payload));
     return true;
   }
   const quiet = silent || payload?.type === 'ping' || payload?.type === 'live_stroke';
   if (quiet) return false;
-  // 若 WebSocket 無法連通，直接改走 HTTP /api/action 備援送出指令，絕不讓任何按鈕失靈！
+  // 若 WebSocket 無法連通或尚未認證完成，直接改走 HTTP /api/action 備援送出指令，絕不讓任何按鈕失靈！
   if (S.token) {
     sendActionHttp(payload);
     return true;
@@ -616,12 +619,14 @@ function buildLobbyOverlayHtml() {
       ...externalAgents.map(a => a.name),
       ...S.selectedBots.map(b => b.name),
     ].join('、') || '無（純真人）';
+    const hostPlayer = S.players.find(p => p.human && p.isHost);
+    const hostLabel = hostPlayer ? `目前房主：${hostPlayer.name}，等待開局中…` : '等待房主設定題庫並按下「開始遊戲」…';
     return `<div class="card lobby-card">
       <div class="lobby-head">
         <h2>大廳等待開局</h2>
         <span class="chip">目前參賽 ${totalReady} 人</span>
       </div>
-      <div class="muted">等待房主設定題庫並按下「開始遊戲」…</div>
+      <div class="muted">${esc(hostLabel)}（若需接管開局，可點右上設定開啟「管理員主控台」）</div>
       <div class="lobby-grid">
         <div class="lobby-block"><label class="lbl">題庫主題</label><div><b>${esc(chosenName)}</b></div></div>
         <div class="lobby-block"><label class="lbl">AI 參賽選手</label><div><b>${esc(botNames)}</b></div></div>
@@ -645,6 +650,12 @@ function buildLobbyOverlayHtml() {
   const haltWarn = S.aiHalted
     ? '<div class="form-error">目前管理員已開啟「AI 緊急煞車」，開局後 API AI 將暫停運作；可於右上房間面板解除。</div>'
     : '';
+  const customTooFew = st.themeId === 'custom' && (st.customWordsCount || 0) < 3;
+  const startBlockedReason = totalReady < 2
+    ? '至少需要 2 位參賽者才能開局'
+    : customTooFew
+      ? `自訂題庫至少需要 3 題（目前 ${st.customWordsCount || 0} 題），填寫後請先按「套用自訂題庫」`
+      : '所有設定已即時同步給全房';
 
   return `<div class="card lobby-card">
     <div class="lobby-head">
@@ -687,8 +698,8 @@ function buildLobbyOverlayHtml() {
     </div>
 
     <div class="lobby-actions">
-      <span class="muted">${totalReady < 2 ? '至少需要 2 位參賽者才能開局' : '所有設定已即時同步給全房'}</span>
-      <button type="button" id="btn-start-match" class="btn primary" ${totalReady < 2 ? 'disabled' : ''}>開始遊戲</button>
+      <span class="muted">${esc(startBlockedReason)}</span>
+      <button type="button" id="btn-start-match" class="btn primary" ${totalReady < 2 || customTooFew ? 'disabled' : ''}>開始遊戲</button>
     </div>
   </div>`;
 }
@@ -1168,7 +1179,17 @@ $('#overlay').addEventListener('click', e => {
     sendWs({ type: 'choose_word', word: wordBtn.dataset.word });
     return;
   }
-  if (e.target.closest('#btn-start-match')) {
+  const startBtn = e.target.closest('#btn-start-match');
+  if (startBtn && !startBtn.disabled) {
+    startBtn.disabled = true;
+    startBtn.textContent = '開局中…';
+    setTimeout(() => {
+      const btn = $('#btn-start-match');
+      if (btn && btn.textContent === '開局中…') {
+        btn.disabled = false;
+        btn.textContent = '開始遊戲';
+      }
+    }, 2500);
     sendWs({ type: 'start_match' });
     return;
   }
@@ -1259,6 +1280,7 @@ $('#admin-auth-form').addEventListener('submit', async e => {
       throw new Error(data.error || '驗證失敗');
     }
     input.value = '';
+    if (data.state) applyServerState(data.state);
     toast('管理員權限已解鎖', 'ok');
   } catch (err) {
     toast(err.message, 'err');
@@ -1311,6 +1333,7 @@ $('#drawer-panel').addEventListener('click', e => {
   }
   if (e.target.closest('#btn-leave')) {
     if (!confirm('確定要離開房間嗎？')) return;
+    S.intentionalLeave = true;
     sendWs({ type: 'leave' });
     localStorage.removeItem('draw_token');
     sessionStorage.removeItem('draw_token');
@@ -1393,6 +1416,12 @@ function applyServerState(d) {
     S.lastRoundKey = newRk;
     S.pendingOps = [];
     S.remoteLiveStroke = null;
+  } else if (S.round?.actions?.length && S.pendingOps.length) {
+    // HTTP 備援輪詢更新 state 時，同步清除伺服器已確認的本地樂觀筆畫，避免重複重疊繪製
+    const confirmedOpIds = new Set(S.round.actions.map(a => a.clientOpId).filter(Boolean));
+    if (confirmedOpIds.size) {
+      S.pendingOps = S.pendingOps.filter(op => !confirmedOpIds.has(op.clientOpId));
+    }
   }
   updateUI();
 }
@@ -1405,7 +1434,7 @@ function startHttpFallbackPolling() {
   fetchRoomStateFallback();
   httpPollTimer = setInterval(() => {
     if (!S.token || document.visibilityState === 'hidden') return;
-    if (S.ws && S.ws.readyState === WebSocket.OPEN) {
+    if (S.ws && S.ws.readyState === WebSocket.OPEN && S.wsReady) {
       stopHttpFallbackPolling();
       return;
     }
@@ -1437,7 +1466,7 @@ async function fetchRoomStateFallback() {
 }
 
 function connectWs() {
-  if (!S.token) return;
+  if (!S.token || S.intentionalLeave) return;
   if (S.ws && (S.ws.readyState === WebSocket.OPEN || S.ws.readyState === WebSocket.CONNECTING)) {
     try { S.ws.close(1000, 'Reconnect'); } catch { /* ignore */ }
   }
@@ -1445,18 +1474,20 @@ function connectWs() {
   // 先不帶 query 或帶 query 皆可；連線成功後立刻送 { type: 'auth', token } 確保就算代理吃掉 query 也能認證成功！
   const ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(S.token)}`);
   S.ws = ws;
-  let gotWsState = false;
+  S.wsReady = false;
 
-  // 若 2.5 秒內 WS 無法開啟或收不到狀態，自動無縫啟用 HTTP 相容備援（手機／嚴格代理照樣 100% 可玩）
+  // 若 2 秒內 WS 無法完成認證收到 state，主動切斷假連線並無縫啟用 HTTP 相容備援（手機／嚴格代理照樣 100% 可玩）
   const fallbackTimer = setTimeout(() => {
-    if (S.ws === ws && (!gotWsState || ws.readyState !== WebSocket.OPEN)) {
+    if (S.ws === ws && !S.wsReady) {
       startHttpFallbackPolling();
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        try { ws.close(4000, 'WS auth timeout'); } catch { /* ignore */ }
+      }
     }
-  }, 2500);
+  }, 2000);
 
   ws.addEventListener('open', () => {
     if (S.ws !== ws) return;
-    S.connected = true;
     awaitingPongSince = 0;
     clearTimeout(reconnectTimer);
     stopHeartbeat();
@@ -1476,7 +1507,7 @@ function connectWs() {
         return;
       }
       if (!awaitingPongSince) awaitingPongSince = Date.now();
-      sendWs({ type: 'ping' }, { silent: true });
+      if (S.wsReady) ws.send(JSON.stringify({ type: 'ping' }));
     }, 8_000);
   });
 
@@ -1487,12 +1518,15 @@ function connectWs() {
     try { msg = JSON.parse(ev.data); } catch { return; }
 
     if (msg.type === 'pong') {
+      S.wsReady = true;
+      S.connected = true;
       if (msg.serverNow) S.offset = msg.serverNow - Date.now();
       return;
     }
 
     if (msg.type === 'state') {
-      gotWsState = true;
+      S.wsReady = true;
+      S.connected = true;
       clearTimeout(fallbackTimer);
       stopHttpFallbackPolling();
       applyServerState(msg.data);
@@ -1535,6 +1569,7 @@ function connectWs() {
   ws.addEventListener('close', ev => {
     // 重要：若這已經是過期的舊連線（已被新連線取代），絕不可影響新連線的狀態與心跳！
     if (S.ws !== ws) return;
+    S.wsReady = false;
     clearTimeout(fallbackTimer);
     stopHeartbeat();
     if (ev.code === 4001) {
@@ -1555,14 +1590,15 @@ function connectWs() {
       showJoinModal('你已被管理員移出房間');
       return;
     }
-    if ([1000, 1001, 4003].includes(ev.code)) {
+    if (S.intentionalLeave || ev.code === 4003) {
       S.connected = false;
+      stopHttpFallbackPolling();
       return;
     }
-    // WS 非正常中斷（例如手機代理擋 WS）：立即啟用 HTTP 備援不中斷操作，背景每 6 秒嘗試切回 WS
+    // 無論任何原因斷線（包含反向代理回傳 1000/1001 關閉 WS）：立即啟用 HTTP 備援不中斷操作，背景每 8 秒嘗試切回 WS
     startHttpFallbackPolling();
     clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connectWs, 6000);
+    reconnectTimer = setTimeout(connectWs, 8000);
   });
 }
 
@@ -1581,6 +1617,7 @@ async function trySilentRejoin(fallbackErr = '') {
     if (!res.ok) return showJoinModal(fallbackErr);
     const data = await res.json();
     S.token = data.token;
+    S.connected = true;
     localStorage.setItem('draw_token', data.token);
     sessionStorage.setItem('draw_token', data.token);
     if (data.state) applyServerState(data.state);
@@ -1595,17 +1632,19 @@ async function trySilentRejoin(fallbackErr = '') {
 // 切回分頁時立即檢查連線：活著就送一次 ping 同步，斷了就立刻無縫重連（不會多生分身）
 document.addEventListener('visibilitychange', () => {
   if (REPLAY_URL || document.visibilityState !== 'visible') return;
-  if (!S.token) return;
-  if (S.ws && S.ws.readyState === WebSocket.OPEN) {
+  if (!S.token || S.intentionalLeave) return;
+  if (S.ws && S.ws.readyState === WebSocket.OPEN && S.wsReady) {
     awaitingPongSince = Date.now();
-    sendWs({ type: 'ping' });
-  } else if (!S.ws || S.ws.readyState === WebSocket.CLOSED) {
-    connectWs();
+    S.ws.send(JSON.stringify({ type: 'ping' }));
+  } else {
+    fetchRoomStateFallback();
+    if (!S.ws || S.ws.readyState === WebSocket.CLOSED) connectWs();
   }
 });
 
 // 僅在真的重新整理／關閉分頁時才關閉 WebSocket（不綁 pagehide，避免手機切分頁／切 App 誤斷）
 window.addEventListener('beforeunload', () => {
+  S.intentionalLeave = true;
   if (S.ws && S.ws.readyState === WebSocket.OPEN) {
     try { S.ws.close(1001, 'Page unload'); } catch { /* ignore */ }
   }
@@ -1659,6 +1698,7 @@ $('#join-form').addEventListener('submit', async e => {
     if (!res.ok) throw new Error(data.error || '加入失敗');
 
     S.token = data.token;
+    S.connected = true;
     localStorage.setItem('draw_token', data.token);
     sessionStorage.setItem('draw_token', data.token);
     localStorage.setItem('draw_name', name);
@@ -1697,6 +1737,7 @@ async function initLive() {
       // 關鍵修正：若主機重啟後換發了新 token，必須寫回 S.token 與 localStorage 再連 WS！
       if (data?.token) {
         S.token = data.token;
+        S.connected = true;
         localStorage.setItem('draw_token', data.token);
         sessionStorage.setItem('draw_token', data.token);
       }

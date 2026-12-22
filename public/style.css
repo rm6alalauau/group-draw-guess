@@ -364,8 +364,10 @@ main { flex: 1; display: flex; gap: 12px; min-height: 0; min-width: 0; width: 10
 }
 .bot-chip button:hover { color: var(--red); }
 .lobby-actions {
+  position: sticky; bottom: -20px; z-index: 2;
   display: flex; gap: 10px; justify-content: space-between; align-items: center; flex-wrap: wrap;
-  padding-top: 10px; border-top: 1.5px solid var(--border);
+  padding: 10px 0 4px; margin-top: auto;
+  background: var(--paper); border-top: 1.5px solid var(--border);
 }
 
 /* 文具盤工具列 */
@@ -537,8 +539,9 @@ main { flex: 1; display: flex; gap: 12px; min-height: 0; min-width: 0; width: 10
     width: min(100%, calc(42dvh * 4 / 3));
     border-radius: 10px;
   }
-  #overlay { padding: 8px; }
+  #overlay { padding: 8px; align-items: flex-start; }
   #overlay .card { padding: 14px; border-radius: 12px; gap: 10px; }
+  .lobby-actions { bottom: -14px; }
   #overlay h1 { font-size: 24px; }
   #overlay h2 { font-size: 17px; }
   .lobby-grid, .vendor-grid { grid-template-columns: 1fr; }

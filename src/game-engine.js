@@ -300,8 +300,11 @@ export class GameEngine extends EventEmitter {
           existing.clientId = cleanClientId;
           this.clientIdToHumanId.set(cleanClientId, existing.id);
         }
+        existing.connected = true;
+        existing.offlineSince = null;
         existing.lastSeen = Date.now();
-        if (!existing.connected) existing.offlineSince = Date.now();
+        this.ensureHost();
+        this.cancelNoHumanGracePause();
         this.emitBroadcast();
         return existing;
       }
@@ -313,8 +316,11 @@ export class GameEngine extends EventEmitter {
       if (existing) {
         if (cleanName) existing.name = cleanName;
         if (isHex(color)) existing.color = color;
+        existing.connected = true;
+        existing.offlineSince = null;
         existing.lastSeen = Date.now();
-        if (!existing.connected) existing.offlineSince = Date.now();
+        this.ensureHost();
+        this.cancelNoHumanGracePause();
         this.emitBroadcast();
         return existing;
       }
@@ -331,8 +337,11 @@ export class GameEngine extends EventEmitter {
         old.clientId = cleanClientId || old.clientId || '';
         if (old.clientId) this.clientIdToHumanId.set(old.clientId, old.id);
         if (isHex(color)) old.color = color;
+        old.connected = true;
+        old.offlineSince = null;
         old.lastSeen = Date.now();
-        old.offlineSince = Date.now();
+        this.ensureHost();
+        this.cancelNoHumanGracePause();
         this.emitBroadcast();
         return old;
       }
@@ -353,17 +362,17 @@ export class GameEngine extends EventEmitter {
       ? color
       : AVATAR_COLORS[this.humans.size % AVATAR_COLORS.length];
 
-    // 重要：剛透過 HTTP /api/join 建立時先標為 connected=false，等 WebSocket 實際連上才變 true，
-    // 徹底杜絕沒連上 WS 的幽靈玩家卡在在線名單！
+    // 加入成功即標為在線並分配房主（確保 HTTP 備援環境下加入瞬間就能看到開局按鈕）；
+    // 若後續 18 秒內既沒連上 WS 也沒任何 HTTP 輪詢，伺服器心跳會自動標為離線並清理，不留幽靈玩家。
     const player = {
       id,
       name: finalName,
       color: chosenColor,
       token: newToken,
       clientId: cleanClientId,
-      connected: false,
-      hasConnectedWs: false,
-      offlineSince: Date.now(),
+      connected: true,
+      hasConfirmedTransport: false,
+      offlineSince: null,
       lastSeen: Date.now(),
       isHost: false,
       isAdmin: false,
@@ -374,6 +383,7 @@ export class GameEngine extends EventEmitter {
     this.tokenToHumanId.set(newToken, id);
     if (cleanClientId) this.clientIdToHumanId.set(cleanClientId, id);
     this.ensureHost();
+    this.cancelNoHumanGracePause();
 
     // 若比賽已經在進行中，中途加入的真人立即加入名單並可以猜題（確保不重複塞入同 ID）
     if (this.game && !this.matchOver() && !this.game.roster.some(p => p.id === player.id)) {
@@ -609,7 +619,7 @@ export class GameEngine extends EventEmitter {
     const h = this.humans.get(playerId);
     if (!h) return;
     h.connected = connected;
-    if (connected) h.hasConnectedWs = true;
+    if (connected) h.hasConfirmedTransport = true;
     h.offlineSince = connected ? null : Date.now();
     h.lastSeen = Date.now();
     this.ensureHost();
@@ -643,7 +653,7 @@ export class GameEngine extends EventEmitter {
     const maxOfflineMs = this.game ? 300_000 : 60_000;
     let changed = false;
     for (const [id, h] of this.humans.entries()) {
-      const limit = h.hasConnectedWs ? maxOfflineMs : 45_000;
+      const limit = h.hasConfirmedTransport ? maxOfflineMs : 30_000;
       if (!h.connected && h.offlineSince && now - h.offlineSince > limit) {
         this.deleteHumanRecord(id);
         if (this.game) {

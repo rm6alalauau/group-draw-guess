@@ -190,7 +190,9 @@ const server = http.createServer(async (req, res) => {
       if (!human) return sendJson(res, { error: '請先加入房間' }, 401);
       try {
         const resAuth = engine.authenticateAdmin(human.id, body.passcode);
-        return sendJson(res, resAuth);
+        human.hasConfirmedTransport = true;
+        if (!human.connected) engine.setHumanConnected(human.id, true);
+        return sendJson(res, { ...resAuth, state: engine.stateForClient(human.id) });
       } catch (err) {
         if (err.status === 401) recordAuthFail(ip);
         throw err;
@@ -241,6 +243,7 @@ const server = http.createServer(async (req, res) => {
       const human = engine.authHumanToken(token);
       if (!human) return sendJson(res, { error: '請先加入房間' }, 401);
       // HTTP 備援輪詢也視為在線呼吸，確保無 WS 環境下同樣有房主與在線狀態
+      human.hasConfirmedTransport = true;
       if (!human.connected) engine.setHumanConnected(human.id, true);
       human.lastSeen = Date.now();
       return sendJson(res, engine.stateForClient(human.id));
@@ -250,6 +253,7 @@ const server = http.createServer(async (req, res) => {
       const body = JSON.parse((await readBody(req)) || '{}');
       const human = engine.authHumanToken(body.token || url.searchParams.get('token'));
       if (!human) return sendJson(res, { error: '請先加入房間' }, 401);
+      human.hasConfirmedTransport = true;
       if (!human.connected) engine.setHumanConnected(human.id, true);
       human.lastSeen = Date.now();
       const result = dispatchPlayerCommand(human.id, body, null);
@@ -646,7 +650,8 @@ setInterval(() => {
   }
   for (const h of engine.humans.values()) {
     const hasWs = (socketsByPlayer.get(h.id)?.size || 0) > 0;
-    if (h.connected && !hasWs && now - (h.lastSeen || 0) > 35_000) {
+    const timeoutMs = h.hasConfirmedTransport ? 35_000 : 18_000;
+    if (h.connected && !hasWs && now - (h.lastSeen || 0) > timeoutMs) {
       engine.setHumanConnected(h.id, false);
     }
   }
