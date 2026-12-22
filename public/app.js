@@ -119,10 +119,18 @@ function toast(msg, cls = '') {
   setTimeout(() => el.remove(), 2600);
 }
 
-function sendWs(payload) {
+function sendWs(payload, { silent = false } = {}) {
   if (S.ws && S.ws.readyState === WebSocket.OPEN) {
     S.ws.send(JSON.stringify(payload));
+    return true;
   }
+  const quiet = silent || payload?.type === 'ping' || payload?.type === 'live_stroke';
+  if (!quiet) {
+    toast('連線重連中，請稍候再點一次…', 'warn');
+    if (S.token) connectWs();
+    else trySilentRejoin('');
+  }
+  return false;
 }
 
 // ===== 零依賴 Web Audio API 輕量遊戲音效 =====
@@ -1214,7 +1222,14 @@ $('#admin-auth-form').addEventListener('submit', async e => {
       body: JSON.stringify({ token: S.token, passcode }),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || '驗證失敗');
+    if (!res.ok) {
+      if (res.status === 401 && /加入房間/.test(data.error || '')) {
+        toast('連線已過期，正在自動重新連線…', 'warn');
+        trySilentRejoin('');
+        return;
+      }
+      throw new Error(data.error || '驗證失敗');
+    }
     input.value = '';
     toast('管理員權限已解鎖', 'ok');
   } catch (err) {
@@ -1373,22 +1388,23 @@ function connectWs() {
   let gotWsState = false;
 
   ws.addEventListener('open', () => {
+    if (S.ws !== ws) return;
     S.connected = true;
     awaitingPongSince = 0;
     clearTimeout(reconnectTimer);
     stopHeartbeat();
     // 連線建立後主動發一次 sync，避免部分代理吃掉 101 升級瞬間的伺服器首包
-    sendWs({ type: 'sync' });
+    sendWs({ type: 'sync' }, { silent: true });
     setTimeout(() => {
-      if (!gotWsState && ws.readyState === WebSocket.OPEN) {
-        sendWs({ type: 'sync' });
+      if (S.ws === ws && !gotWsState && ws.readyState === WebSocket.OPEN) {
+        sendWs({ type: 'sync' }, { silent: true });
         fetchRoomStateFallback();
       }
     }, 1800);
 
     // 僅在前台分頁時送應用層 ping；切到背景時交由瀏覽器底層自動回覆伺服器原生 WS ping，絕不誤殺連線！
     heartbeatTimer = setInterval(() => {
-      if (ws.readyState !== WebSocket.OPEN) return;
+      if (S.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
       if (document.visibilityState === 'hidden') {
         awaitingPongSince = 0;
         return;
@@ -1399,11 +1415,12 @@ function connectWs() {
         return;
       }
       if (!awaitingPongSince) awaitingPongSince = Date.now();
-      sendWs({ type: 'ping' });
+      sendWs({ type: 'ping' }, { silent: true });
     }, 8_000);
   });
 
   ws.addEventListener('message', ev => {
+    if (S.ws !== ws) return;
     awaitingPongSince = 0;
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
@@ -1453,9 +1470,26 @@ function connectWs() {
   });
 
   ws.addEventListener('close', ev => {
+    // 重要：若這已經是過期的舊連線（已被新連線取代），絕不可影響新連線的狀態與心跳！
+    if (S.ws !== ws) return;
     S.connected = false;
     stopHeartbeat();
-    if ([1000, 1001, 4001, 4002, 4003].includes(ev.code)) return;
+    if (ev.code === 4001) {
+      // iOS Safari 常會吞掉關閉前的 JSON 訊息直接收到 4001：在此直接自動靜默重連
+      localStorage.removeItem('draw_token');
+      sessionStorage.removeItem('draw_token');
+      S.token = '';
+      trySilentRejoin('');
+      return;
+    }
+    if (ev.code === 4002) {
+      localStorage.removeItem('draw_token');
+      sessionStorage.removeItem('draw_token');
+      S.token = '';
+      showJoinModal('你已被管理員移出房間');
+      return;
+    }
+    if ([1000, 1001, 4003].includes(ev.code)) return;
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connectWs, 1500);
   });

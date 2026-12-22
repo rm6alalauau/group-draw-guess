@@ -405,7 +405,7 @@ engine.on('kicked', ({ targetId }) => {
   if (!set) return;
   for (const client of set) {
     sendWs(client, { type: 'error', code: 'KICKED', message: '你已被管理員移出房間' });
-    client.close(4002, 'Kicked');
+    setTimeout(() => { try { client.close(4002, 'Kicked'); } catch { /* ignore */ } }, 50);
   }
   socketsByPlayer.delete(targetId);
 });
@@ -415,8 +415,8 @@ wss.on('connection', (ws, req) => {
   const token = url.searchParams.get('token');
   const human = engine.authHumanToken(token);
   if (!human) {
-    sendWs(ws, { type: 'error', message: '連線憑證無效，請重新加入房間', code: 'UNAUTHORIZED' });
-    ws.close(4001, 'Unauthorized');
+    sendWs(ws, { type: 'error', message: '連線憑證已過期，正在重新連線', code: 'UNAUTHORIZED' });
+    setTimeout(() => { try { ws.close(4001, 'Unauthorized'); } catch { /* ignore */ } }, 50);
     return;
   }
 
@@ -427,7 +427,7 @@ wss.on('connection', (ws, req) => {
     for (const oldWs of existingSet) {
       try {
         sendWs(oldWs, { type: 'error', code: 'REPLACED', message: '偵測到你在新視窗重新連線，已切換至最新連線' });
-        oldWs.close(4003, 'Replaced');
+        setTimeout(() => { try { oldWs.close(4003, 'Replaced'); } catch { /* ignore */ } }, 50);
       } catch { /* ignore */ }
     }
     existingSet.clear();

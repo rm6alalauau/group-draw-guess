@@ -301,6 +301,7 @@ export class GameEngine extends EventEmitter {
           this.clientIdToHumanId.set(cleanClientId, existing.id);
         }
         existing.lastSeen = Date.now();
+        if (!existing.connected) existing.offlineSince = Date.now();
         this.emitBroadcast();
         return existing;
       }
@@ -316,6 +317,7 @@ export class GameEngine extends EventEmitter {
         if (cleanName) existing.name = cleanName;
         if (isHex(color)) existing.color = color;
         existing.lastSeen = Date.now();
+        if (!existing.connected) existing.offlineSince = Date.now();
         this.tokenToHumanId.set(freshToken, existing.id);
         this.emitBroadcast();
         return existing;
@@ -335,6 +337,7 @@ export class GameEngine extends EventEmitter {
         if (old.clientId) this.clientIdToHumanId.set(old.clientId, old.id);
         if (isHex(color)) old.color = color;
         old.lastSeen = Date.now();
+        old.offlineSince = Date.now();
         this.tokenToHumanId.set(freshToken, old.id);
         this.emitBroadcast();
         return old;
@@ -642,11 +645,11 @@ export class GameEngine extends EventEmitter {
   }
 
   pruneOfflineHumans(now = Date.now()) {
-    // 延長保留時間（大廳 60 秒、比賽中 5 分鐘）；但從未成功連上 WS 的幽靈請求 15 秒內即清除
+    // 延長保留時間（大廳 60 秒、比賽中 5 分鐘）；剛 /api/join 尚未連上 WS 給予 45 秒握手寬限（相容較慢行動網路）
     const maxOfflineMs = this.game ? 300_000 : 60_000;
     let changed = false;
     for (const [id, h] of this.humans.entries()) {
-      const limit = h.hasConnectedWs ? maxOfflineMs : 15_000;
+      const limit = h.hasConnectedWs ? maxOfflineMs : 45_000;
       if (!h.connected && h.offlineSince && now - h.offlineSince > limit) {
         this.deleteHumanRecord(id);
         if (this.game) {
