@@ -232,7 +232,15 @@ const server = http.createServer(async (req, res) => {
         name: player.name,
         color: player.color,
         isHost: player.isHost,
+        state: engine.stateForClient(player.id),
       });
+    }
+
+    if (url.pathname === '/api/room-state' && req.method === 'GET') {
+      const token = url.searchParams.get('token');
+      const human = engine.authHumanToken(token);
+      if (!human) return sendJson(res, { error: '請先加入房間' }, 401);
+      return sendJson(res, engine.stateForClient(human.id));
     }
 
     if (url.pathname === '/api/canvas.png' && req.method === 'GET') {
@@ -341,21 +349,32 @@ const server = http.createServer(async (req, res) => {
 });
 
 // ===== WebSocket 即時同步 =====
-const wss = new WebSocketServer({ server, path: '/ws' });
+// 關閉 perMessageDeflate，避免部分雲端反向代理／Tunnel 壓縮幀卡住或丟失
+const wss = new WebSocketServer({ server, path: '/ws', perMessageDeflate: false });
 const socketsByPlayer = new Map(); // playerId -> Set<ws>
 
 function sendWs(ws, payload) {
   if (ws.readyState === ws.OPEN) {
-    ws.send(JSON.stringify(payload));
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch (err) {
+      console.error('[WS 傳送失敗]', err.message);
+    }
   }
 }
 
 function broadcastState() {
   for (const [playerId, set] of socketsByPlayer.entries()) {
-    const state = engine.stateForClient(playerId);
-    const serialized = JSON.stringify({ type: 'state', data: state });
-    for (const ws of set) {
-      if (ws.readyState === ws.OPEN) ws.send(serialized);
+    try {
+      const state = engine.stateForClient(playerId);
+      const serialized = JSON.stringify({ type: 'state', data: state });
+      for (const ws of set) {
+        if (ws.readyState === ws.OPEN) {
+          try { ws.send(serialized); } catch { /* ignore */ }
+        }
+      }
+    } catch (err) {
+      console.error(`[廣播狀態失敗 ${playerId}]`, err.message);
     }
   }
 }
@@ -415,9 +434,8 @@ wss.on('connection', (ws, req) => {
   }
   if (!socketsByPlayer.has(playerId)) socketsByPlayer.set(playerId, new Set());
   socketsByPlayer.get(playerId).add(ws);
+  // setHumanConnected 內部會呼叫 emitBroadcast()，已會將最新 state 推給含此連線在內的所有玩家
   engine.setHumanConnected(playerId, true);
-
-  sendWs(ws, { type: 'state', data: engine.stateForClient(playerId) });
 
   ws.lastHeartbeat = Date.now();
   ws.on('pong', () => { ws.lastHeartbeat = Date.now(); });
@@ -435,6 +453,9 @@ wss.on('connection', (ws, req) => {
       switch (msg.type) {
         case 'ping':
           sendWs(ws, { type: 'pong', serverNow: Date.now() });
+          break;
+        case 'sync':
+          sendWs(ws, { type: 'state', data: engine.stateForClient(playerId) });
           break;
         case 'update_settings':
           engine.updateSettings(playerId, msg.settings || {});

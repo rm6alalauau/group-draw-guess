@@ -1316,6 +1316,52 @@ function stopHeartbeat() {
   awaitingPongSince = 0;
 }
 
+function applyServerState(d) {
+  if (!d) return;
+  const oldRk = S.lastRoundKey;
+  S.offset = (d.serverNow || Date.now()) - Date.now();
+  S.you = d.you;
+  S.isHost = d.isHost;
+  S.isAdmin = Boolean(d.isAdmin);
+  S.adminPasswordEnabled = Boolean(d.adminPasswordEnabled);
+  S.aiHalted = Boolean(d.aiHalted);
+  S.config = d.config || S.config;
+  S.settings = d.settings || S.settings;
+  S.providers = d.providers || { gemini: false, openai: false };
+  S.personas = d.personas || {};
+  S.selectedBots = d.selectedBots || [];
+  S.themes = d.themes || [];
+  S.players = d.players || [];
+  S.byId = Object.fromEntries(S.players.map(p => [p.id, p]));
+  S.game = d.game;
+  S.round = d.round;
+  S.chatLog = d.chatLog || [];
+  S.remoteLiveStroke = d.liveStroke || null;
+  S.auto = d.auto;
+  S.autoPaused = d.autoPaused;
+  S.replays = d.replays || [];
+
+  const newRk = roundKey();
+  if (newRk !== oldRk || S.round?.phase !== 'drawing') {
+    S.drawing = null;
+    S.activePointerId = null;
+  }
+  if (newRk !== oldRk) {
+    S.lastRoundKey = newRk;
+    S.pendingOps = [];
+    S.remoteLiveStroke = null;
+  }
+  updateUI();
+}
+
+async function fetchRoomStateFallback() {
+  if (!S.token) return;
+  try {
+    const res = await fetch(`/api/room-state?token=${encodeURIComponent(S.token)}`);
+    if (res.ok) applyServerState(await res.json());
+  } catch { /* ignore */ }
+}
+
 function connectWs() {
   if (!S.token) return;
   if (S.ws && (S.ws.readyState === WebSocket.OPEN || S.ws.readyState === WebSocket.CONNECTING)) {
@@ -1324,12 +1370,22 @@ function connectWs() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(S.token)}`);
   S.ws = ws;
+  let gotWsState = false;
 
   ws.addEventListener('open', () => {
     S.connected = true;
     awaitingPongSince = 0;
     clearTimeout(reconnectTimer);
     stopHeartbeat();
+    // 連線建立後主動發一次 sync，避免部分代理吃掉 101 升級瞬間的伺服器首包
+    sendWs({ type: 'sync' });
+    setTimeout(() => {
+      if (!gotWsState && ws.readyState === WebSocket.OPEN) {
+        sendWs({ type: 'sync' });
+        fetchRoomStateFallback();
+      }
+    }, 1800);
+
     // 僅在前台分頁時送應用層 ping；切到背景時交由瀏覽器底層自動回覆伺服器原生 WS ping，絕不誤殺連線！
     heartbeatTimer = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
@@ -1358,41 +1414,8 @@ function connectWs() {
     }
 
     if (msg.type === 'state') {
-      const d = msg.data;
-      const oldRk = S.lastRoundKey;
-      S.offset = d.serverNow - Date.now();
-      S.you = d.you;
-      S.isHost = d.isHost;
-      S.isAdmin = Boolean(d.isAdmin);
-      S.adminPasswordEnabled = Boolean(d.adminPasswordEnabled);
-      S.aiHalted = Boolean(d.aiHalted);
-      S.config = d.config;
-      S.settings = d.settings;
-      S.providers = d.providers || { gemini: false, openai: false };
-      S.personas = d.personas || {};
-      S.selectedBots = d.selectedBots || [];
-      S.themes = d.themes || [];
-      S.players = d.players || [];
-      S.byId = Object.fromEntries(S.players.map(p => [p.id, p]));
-      S.game = d.game;
-      S.round = d.round;
-      S.chatLog = d.chatLog || [];
-      S.remoteLiveStroke = d.liveStroke || null;
-      S.auto = d.auto;
-      S.autoPaused = d.autoPaused;
-      S.replays = d.replays || [];
-
-      const newRk = roundKey();
-      if (newRk !== oldRk || S.round?.phase !== 'drawing') {
-        S.drawing = null;
-        S.activePointerId = null;
-      }
-      if (newRk !== oldRk) {
-        S.lastRoundKey = newRk;
-        S.pendingOps = [];
-        S.remoteLiveStroke = null;
-      }
-      updateUI();
+      gotWsState = true;
+      applyServerState(msg.data);
     } else if (msg.type === 'actions') {
       if (S.round && Array.isArray(msg.actions)) {
         const existingIds = new Set(S.round.actions.map(a => a.id));
@@ -1455,6 +1478,7 @@ async function trySilentRejoin(fallbackErr = '') {
     S.token = data.token;
     localStorage.setItem('draw_token', data.token);
     sessionStorage.setItem('draw_token', data.token);
+    if (data.state) applyServerState(data.state);
     connectWs();
   } catch {
     showJoinModal(fallbackErr);
@@ -1535,6 +1559,7 @@ $('#join-form').addEventListener('submit', async e => {
     localStorage.setItem('draw_name', name);
     localStorage.setItem('draw_color', selectedColor);
     $('#join-modal').classList.add('hidden');
+    if (data.state) applyServerState(data.state);
     connectWs();
   } catch (err) {
     errEl.textContent = err.message;
@@ -1570,6 +1595,7 @@ async function initLive() {
         localStorage.setItem('draw_token', data.token);
         sessionStorage.setItem('draw_token', data.token);
       }
+      if (data?.state) applyServerState(data.state);
       connectWs();
       return;
     }
