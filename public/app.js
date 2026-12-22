@@ -52,7 +52,7 @@ let opSeq = 1;
 const nextOpId = () => `op_${Date.now().toString(36)}_${opSeq++}`;
 
 const S = {
-  token: sessionStorage.getItem('draw_token') || '',
+  token: localStorage.getItem('draw_token') || sessionStorage.getItem('draw_token') || '',
   you: null,
   isHost: false,
   isAdmin: false,
@@ -797,6 +797,19 @@ function updateDrawerPanel() {
     const haltBtn = $('#btn-halt-ai');
     haltBtn.textContent = S.aiHalted ? '解除 AI 煞車' : '緊急停止所有 AI';
     haltBtn.className = S.aiHalted ? 'btn primary' : 'btn danger';
+
+    // 管理員踢人名單（排除自己，列出所有真人／離線殘留／外部 AI／API 模型）
+    const kickables = S.players.filter(p => p.id !== S.you);
+    const kickHtml = kickables.length
+      ? kickables.map(p => {
+          const stateLabel = p.human
+            ? (p.connected === false ? '已離線' : '在線')
+            : p.externalAgent ? '外部 AI' : 'API 模型';
+          return `<option value="${esc(p.id)}">${esc(p.name)}（${stateLabel}）</option>`;
+        }).join('')
+      : '<option value="">房內無其他玩家可踢除</option>';
+    setEl('#admin-kick-select', kickHtml, true);
+    $('#btn-kick-player').disabled = kickables.length === 0;
   }
 
   const me = S.byId[S.you];
@@ -1194,6 +1207,14 @@ $('#drawer-panel').addEventListener('click', e => {
     sendWs({ type: cmd });
     return;
   }
+  if (e.target.closest('#btn-kick-player')) {
+    const targetId = $('#admin-kick-select').value;
+    if (!targetId) return;
+    const targetName = S.byId[targetId]?.name || '該玩家';
+    if (!confirm(`確定要將「${targetName}」踢出房間嗎？`)) return;
+    sendWs({ type: 'kick_player', targetId });
+    return;
+  }
   if (e.target.closest('#btn-transfer')) {
     const targetId = $('#transfer-select').value;
     if (targetId) sendWs({ type: 'transfer_host', targetId });
@@ -1202,6 +1223,7 @@ $('#drawer-panel').addEventListener('click', e => {
   if (e.target.closest('#btn-leave')) {
     if (!confirm('確定要離開房間嗎？')) return;
     sendWs({ type: 'leave' });
+    localStorage.removeItem('draw_token');
     sessionStorage.removeItem('draw_token');
     location.reload();
   }
@@ -1237,22 +1259,50 @@ addEventListener('keydown', e => {
   }
 });
 
-// ===== WebSocket 連線與自動重連 =====
+// ===== WebSocket 連線、5 秒呼吸心跳與自動重連 =====
 let reconnectTimer = null;
+let heartbeatTimer = null;
+let lastServerPong = 0;
+
+function stopHeartbeat() {
+  clearInterval(heartbeatTimer);
+  heartbeatTimer = null;
+}
+
 function connectWs() {
   if (!S.token) return;
+  if (S.ws && (S.ws.readyState === WebSocket.OPEN || S.ws.readyState === WebSocket.CONNECTING)) {
+    try { S.ws.close(1000, 'Reconnect'); } catch { /* ignore */ }
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(S.token)}`);
   S.ws = ws;
 
   ws.addEventListener('open', () => {
     S.connected = true;
+    lastServerPong = Date.now();
     clearTimeout(reconnectTimer);
+    stopHeartbeat();
+    // 每 5 秒送一次應用層呼吸訊號，超過 15 秒沒收到伺服器回應就主動重連
+    heartbeatTimer = setInterval(() => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      if (Date.now() - lastServerPong > 15_000) {
+        try { ws.close(4000, 'Heartbeat timeout'); } catch { /* ignore */ }
+        return;
+      }
+      sendWs({ type: 'ping' });
+    }, 5_000);
   });
 
   ws.addEventListener('message', ev => {
+    lastServerPong = Date.now();
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
+
+    if (msg.type === 'pong') {
+      if (msg.serverNow) S.offset = msg.serverNow - Date.now();
+      return;
+    }
 
     if (msg.type === 'state') {
       const d = msg.data;
@@ -1306,20 +1356,35 @@ function connectWs() {
       S.remoteLiveStroke = msg.stroke;
     } else if (msg.type === 'toast') {
       toast(msg.message, msg.level || '');
-    } else if (msg.type === 'error' && msg.code === 'UNAUTHORIZED') {
+    } else if (msg.type === 'error' && (msg.code === 'UNAUTHORIZED' || msg.code === 'KICKED')) {
+      localStorage.removeItem('draw_token');
       sessionStorage.removeItem('draw_token');
       S.token = '';
-      showJoinModal();
+      stopHeartbeat();
+      showJoinModal(msg.message || '');
+    } else if (msg.type === 'error' && msg.code === 'REPLACED') {
+      stopHeartbeat();
+      toast(msg.message || '此帳號已在其他分頁連線', 'err');
     }
   });
 
   ws.addEventListener('close', ev => {
     S.connected = false;
-    if (ev.code === 4001 || ev.code === 1000) return;
+    stopHeartbeat();
+    if ([1000, 1001, 4001, 4002, 4003].includes(ev.code)) return;
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connectWs, 1800);
   });
 }
+
+// 重新整理或關閉分頁前主動關閉 WebSocket，避免代理伺服器殘留半開連線
+function closeBeforeUnload() {
+  if (S.ws && S.ws.readyState === WebSocket.OPEN) {
+    try { S.ws.close(1001, 'Page unload'); } catch { /* ignore */ }
+  }
+}
+window.addEventListener('pagehide', closeBeforeUnload);
+window.addEventListener('beforeunload', closeBeforeUnload);
 
 // ===== 加入房間彈窗 =====
 let selectedColor = localStorage.getItem('draw_color') || AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
@@ -1369,6 +1434,7 @@ $('#join-form').addEventListener('submit', async e => {
     if (!res.ok) throw new Error(data.error || '加入失敗');
 
     S.token = data.token;
+    localStorage.setItem('draw_token', data.token);
     sessionStorage.setItem('draw_token', data.token);
     localStorage.setItem('draw_name', name);
     localStorage.setItem('draw_color', selectedColor);
@@ -1403,6 +1469,7 @@ async function initLive() {
       connectWs();
       return;
     }
+    localStorage.removeItem('draw_token');
     sessionStorage.removeItem('draw_token');
     S.token = '';
   }

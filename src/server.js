@@ -343,6 +343,16 @@ engine.on('live-stroke', ({ drawer, stroke }) => {
   }
 });
 
+engine.on('kicked', ({ targetId }) => {
+  const set = socketsByPlayer.get(targetId);
+  if (!set) return;
+  for (const client of set) {
+    sendWs(client, { type: 'error', code: 'KICKED', message: '你已被管理員移出房間' });
+    client.close(4002, 'Kicked');
+  }
+  socketsByPlayer.delete(targetId);
+});
+
 wss.on('connection', (ws, req) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const token = url.searchParams.get('token');
@@ -354,16 +364,28 @@ wss.on('connection', (ws, req) => {
   }
 
   const playerId = human.id;
+  // 同一玩家重整或新分頁連入時，立刻關閉該帳號殘留的舊連線，不留殭屍連線！
+  const existingSet = socketsByPlayer.get(playerId);
+  if (existingSet && existingSet.size > 0) {
+    for (const oldWs of existingSet) {
+      try {
+        sendWs(oldWs, { type: 'error', code: 'REPLACED', message: '偵測到你在新視窗重新連線，已切換至最新連線' });
+        oldWs.close(4003, 'Replaced');
+      } catch { /* ignore */ }
+    }
+    existingSet.clear();
+  }
   if (!socketsByPlayer.has(playerId)) socketsByPlayer.set(playerId, new Set());
   socketsByPlayer.get(playerId).add(ws);
   engine.setHumanConnected(playerId, true);
 
   sendWs(ws, { type: 'state', data: engine.stateForClient(playerId) });
 
-  ws.isAlive = true;
-  ws.on('pong', () => { ws.isAlive = true; });
+  ws.lastHeartbeat = Date.now();
+  ws.on('pong', () => { ws.lastHeartbeat = Date.now(); });
 
   ws.on('message', raw => {
+    ws.lastHeartbeat = Date.now();
     let msg;
     try {
       msg = JSON.parse(raw.toString('utf8'));
@@ -439,9 +461,11 @@ wss.on('connection', (ws, req) => {
         case 'transfer_host':
           engine.transferHost(playerId, msg.targetId);
           break;
-        case 'kick_player':
-          engine.kickHuman(playerId, msg.targetId);
+        case 'kick_player': {
+          const kicked = engine.kickPlayer(playerId, msg.targetId);
+          sendWs(ws, { type: 'toast', level: 'ok', message: `已將「${kicked.name}」移出房間` });
           break;
+        }
         case 'choose_word':
           engine.chooseWord(playerId, msg.word);
           break;
@@ -490,17 +514,17 @@ wss.on('connection', (ws, req) => {
 // 100ms 遊戲倒數與自動流程
 setInterval(() => engine.tick(), 100);
 
-// WebSocket 心跳檢查（避免手機切背景後殘留殭屍連線）
+// WebSocket 呼吸心跳巡檢（每 5 秒檢查，超過 12 秒無任何回應／ping／pong 立即踢斷殭屍連線）
 setInterval(() => {
+  const now = Date.now();
   for (const ws of wss.clients) {
-    if (!ws.isAlive) {
+    if (now - (ws.lastHeartbeat || 0) > 12_000) {
       ws.terminate();
       continue;
     }
-    ws.isAlive = false;
-    ws.ping();
+    try { ws.ping(); } catch { /* ignore */ }
   }
-}, 25_000);
+}, 5_000);
 
 server.listen(PORT, HOST, () => {
   console.log(`\n🎨 群組你畫我猜已啟動！`);

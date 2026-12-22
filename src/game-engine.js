@@ -251,6 +251,7 @@ export class GameEngine extends EventEmitter {
         if (cleanName) existing.name = cleanName;
         if (isHex(color)) existing.color = color;
         existing.connected = true;
+        existing.offlineSince = null;
         existing.lastSeen = Date.now();
         this.ensureHost();
         this.emitBroadcast();
@@ -260,6 +261,23 @@ export class GameEngine extends EventEmitter {
 
     const cleanName = String(name ?? '').trim().slice(0, 14);
     if (!cleanName) fail('請輸入暱稱');
+
+    // 若有同名且目前「已離線」的玩家，直接接手原位置並換發新 token，避免重整產生分身
+    for (const old of this.humans.values()) {
+      if (!old.connected && old.name === cleanName) {
+        this.tokenToHumanId.delete(old.token);
+        const freshToken = crypto.randomBytes(16).toString('hex');
+        old.token = freshToken;
+        if (isHex(color)) old.color = color;
+        old.connected = true;
+        old.offlineSince = null;
+        old.lastSeen = Date.now();
+        this.tokenToHumanId.set(freshToken, old.id);
+        this.ensureHost();
+        this.emitBroadcast();
+        return old;
+      }
+    }
 
     const id = 'h_' + crypto.randomBytes(4).toString('hex');
     const newToken = crypto.randomBytes(16).toString('hex');
@@ -273,6 +291,7 @@ export class GameEngine extends EventEmitter {
       color: chosenColor,
       token: newToken,
       connected: true,
+      offlineSince: null,
       lastSeen: Date.now(),
       isHost: this.humans.size === 0,
       isAdmin: false,
@@ -481,6 +500,7 @@ export class GameEngine extends EventEmitter {
     const h = this.humans.get(playerId);
     if (!h) return;
     h.connected = connected;
+    h.offlineSince = connected ? null : Date.now();
     h.lastSeen = Date.now();
     this.ensureHost();
 
@@ -494,6 +514,27 @@ export class GameEngine extends EventEmitter {
     }
 
     this.emitBroadcast();
+  }
+
+  pruneOfflineHumans(now = Date.now()) {
+    const maxOfflineMs = this.game ? 90_000 : 15_000;
+    let changed = false;
+    for (const [id, h] of this.humans.entries()) {
+      if (!h.connected && h.offlineSince && now - h.offlineSince > maxOfflineMs) {
+        this.tokenToHumanId.delete(h.token);
+        this.humans.delete(id);
+        if (this.game) {
+          this.game.roster = this.game.roster.filter(p => p.id !== id);
+        }
+        if (this.round?.guesses) delete this.round.guesses[id];
+        console.log(`[呼吸清理] 移除離線超時玩家：${h.name}`);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.ensureHost();
+      this.emitBroadcast();
+    }
   }
 
   leaveHuman(playerId) {
@@ -532,10 +573,59 @@ export class GameEngine extends EventEmitter {
     this.emitBroadcast();
   }
 
-  kickHuman(actorId, targetId) {
-    this.assertHost(actorId);
+  kickPlayer(actorId, targetId) {
+    this.assertAdmin(actorId);
+    if (!targetId) fail('請選擇要踢出的玩家');
     if (actorId === targetId) fail('不能踢出自己');
-    this.leaveHuman(targetId);
+
+    let removedName = '';
+    if (this.humans.has(targetId)) {
+      const h = this.humans.get(targetId);
+      removedName = h.name;
+      this.tokenToHumanId.delete(h.token);
+      this.humans.delete(targetId);
+    } else if (this.externalAgents.has(targetId)) {
+      const a = this.externalAgents.get(targetId);
+      removedName = a.name;
+      this.tokenToAgentId.delete(a.token);
+      this.externalAgents.delete(targetId);
+    } else if (this.selectedBots.some(b => b.id === targetId)) {
+      const b = this.selectedBots.find(x => x.id === targetId);
+      removedName = b.name;
+      this.selectedBots = this.selectedBots.filter(x => x.id !== targetId);
+      this.emit('stop-bots');
+    } else {
+      fail('找不到目標玩家');
+    }
+
+    if (this.game) {
+      this.game.roster = this.game.roster.filter(p => p.id !== targetId);
+    }
+    if (this.round) {
+      if (this.round.guesses) delete this.round.guesses[targetId];
+      // 若被踢出的是當前畫手，立刻安全結束本輪以免卡死
+      if (this.round.drawer === targetId) {
+        if (this.round.phase === 'drawing') {
+          this.endRoundInternal('host', true);
+        } else if (this.round.phase === 'ready') {
+          this.round = null;
+          this.auto = null;
+          if (!this.matchOver() && this.game && this.game.roster.length >= 2) {
+            this.newRoundInternal();
+          }
+        }
+      }
+    }
+
+    this.ensureHost();
+    this.emit('kicked', { targetId, name: removedName });
+    this.emitBroadcast();
+    console.log(`[管理員] 已將「${removedName}」移出房間`);
+    return { ok: true, name: removedName };
+  }
+
+  kickHuman(actorId, targetId) {
+    return this.kickPlayer(actorId, targetId);
   }
 
   assertHost(playerId) {
@@ -594,6 +684,16 @@ export class GameEngine extends EventEmitter {
     this.emitBroadcast();
   }
 
+  purgeOfflineHumansNow() {
+    for (const [id, h] of this.humans.entries()) {
+      if (!h.connected) {
+        this.tokenToHumanId.delete(h.token);
+        this.humans.delete(id);
+      }
+    }
+    this.ensureHost();
+  }
+
   adminResetLobby(actorId) {
     this.assertAdmin(actorId);
     this.emit('stop-bots');
@@ -605,6 +705,7 @@ export class GameEngine extends EventEmitter {
     this.auto = null;
     this.autoPaused = false;
     this.liveStroke = null;
+    this.purgeOfflineHumansNow();
     this.historyGames = this.scanRecentReplays();
     console.log('[管理員] 已強制停止 AI 並重置回大廳');
     this.emitBroadcast();
@@ -805,6 +906,7 @@ export class GameEngine extends EventEmitter {
     this.auto = null;
     this.autoPaused = false;
     this.liveStroke = null;
+    this.purgeOfflineHumansNow();
     this.historyGames = this.scanRecentReplays();
     this.emitBroadcast();
   }
@@ -1202,9 +1304,13 @@ export class GameEngine extends EventEmitter {
     };
   }
 
-  // ===== 每 100ms 心跳檢查倒數與自動流程 =====
+  // ===== 每 100ms 心跳檢查倒數、自動流程與離線清理 =====
   tick() {
     const now = Date.now();
+    if (!this._lastPruneAt || now - this._lastPruneAt >= 2000) {
+      this._lastPruneAt = now;
+      this.pruneOfflineHumans(now);
+    }
     if (this.round?.phase === 'drawing' && now >= this.round.endAt) {
       this.endRoundInternal('time', true);
     }
