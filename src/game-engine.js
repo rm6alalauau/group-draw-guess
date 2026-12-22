@@ -135,6 +135,8 @@ export class GameEngine extends EventEmitter {
     this.chatSeq = 1;
     this.lastChatAt = new Map(); // playerId -> timestamp（防連點洗版）
     this._saveRoundTimer = null;
+    this._noHumanTimer = null; // 全員離線寬限計時器（35 秒後才自動暫停）
+    this.pausedByNoHumans = false;
     this.historyGames = this.scanRecentReplays();
   }
 
@@ -349,8 +351,8 @@ export class GameEngine extends EventEmitter {
     this.tokenToHumanId.set(newToken, id);
     this.ensureHost();
 
-    // 若比賽已經在進行中，中途加入的真人立即加入名單並可以猜題
-    if (this.game && !this.matchOver()) {
+    // 若比賽已經在進行中，中途加入的真人立即加入名單並可以猜題（確保不重複塞入同 ID）
+    if (this.game && !this.matchOver() && !this.game.roster.some(p => p.id === player.id)) {
       const entry = {
         id: player.id,
         name: player.name,
@@ -360,10 +362,10 @@ export class GameEngine extends EventEmitter {
         model: player.isHost ? '房主' : '真人玩家',
       };
       this.game.roster.push(entry);
-      this.game.totals[player.id] = 0;
+      this.game.totals[player.id] = this.game.totals[player.id] ?? 0;
       if (this.round && this.round.phase !== 'ended') {
-        this.round.totalsBefore[player.id] = 0;
-        if (this.round.drawer !== player.id) {
+        this.round.totalsBefore[player.id] = this.round.totalsBefore[player.id] ?? 0;
+        if (this.round.drawer !== player.id && !this.round.guesses[player.id]) {
           this.round.guesses[player.id] = { count: 0, rank: 0 };
         }
       }
@@ -543,6 +545,42 @@ export class GameEngine extends EventEmitter {
     return s;
   }
 
+  scheduleNoHumanGracePause() {
+    if (this._noHumanTimer) return;
+    const graceMs = Number(process.env.NO_HUMAN_GRACE_MS) || 35_000;
+    this._noHumanTimer = setTimeout(() => {
+      this._noHumanTimer = null;
+      const onlineHumans = [...this.humans.values()].filter(x => x.connected).length;
+      if (onlineHumans === 0 && (this.game || this.round)) {
+        this.autoPaused = true;
+        this.pausedByNoHumans = true;
+        this.auto = null;
+        this.emit('stop-bots');
+        console.log('[防燒額度保護] 房內連續 35 秒無在線真人，已自動暫停流程並停止 AI 呼叫');
+        this.emitBroadcast();
+      }
+    }, graceMs);
+  }
+
+  cancelNoHumanGracePause() {
+    if (this._noHumanTimer) {
+      clearTimeout(this._noHumanTimer);
+      this._noHumanTimer = null;
+    }
+    // 若先前是因為全員離線超過 35 秒才自動暫停（非管理員手動暫停／煞車），真人回來時自動恢復
+    if (this.pausedByNoHumans && !this.aiHalted) {
+      this.pausedByNoHumans = false;
+      this.autoPaused = false;
+      if (!this.auto && this.round?.phase === 'ended' && !this.matchOver()) {
+        this.schedule('next', this.settings.breakSeconds);
+      } else if (!this.auto && this.round?.phase === 'ready') {
+        const d = this.getPlayerById(this.round.drawer);
+        this.schedule(d?.human ? 'auto-choose' : 'start', d?.human ? this.settings.chooseSeconds : this.settings.readySeconds);
+      }
+      console.log('[防燒額度保護] 真人已重連，自動恢復先前的流程');
+    }
+  }
+
   setHumanConnected(playerId, connected) {
     const h = this.humans.get(playerId);
     if (!h) return;
@@ -551,22 +589,23 @@ export class GameEngine extends EventEmitter {
     h.lastSeen = Date.now();
     this.ensureHost();
 
-    // 防燒額度保護：若所有真人都離線，自動暫停自動流程並中止正在跑的 API AI
+    // 防燒額度保護：無在線真人時給予 35 秒寬限期（切分頁／手機切 App 不會立刻暫停）
     const onlineHumans = [...this.humans.values()].filter(x => x.connected).length;
     if (onlineHumans === 0 && (this.game || this.round)) {
-      this.autoPaused = true;
-      this.auto = null;
-      this.emit('stop-bots');
-      console.log('[防燒額度保護] 房內目前無在線真人，已自動暫停流程並停止 AI 呼叫');
-    } else if (onlineHumans > 0 && !connected) {
-      this.checkRoundCompletionAfterPlayerChange(playerId, false);
+      this.scheduleNoHumanGracePause();
+    } else if (onlineHumans > 0) {
+      this.cancelNoHumanGracePause();
+      if (!connected) {
+        this.checkRoundCompletionAfterPlayerChange(playerId, false);
+      }
     }
 
     this.emitBroadcast();
   }
 
   pruneOfflineHumans(now = Date.now()) {
-    const maxOfflineMs = this.game ? 90_000 : 15_000;
+    // 延長保留時間（大廳 60 秒、比賽中 5 分鐘），避免切分頁回來被清掉憑證而重連出分身
+    const maxOfflineMs = this.game ? 300_000 : 60_000;
     let changed = false;
     for (const [id, h] of this.humans.entries()) {
       if (!h.connected && h.offlineSince && now - h.offlineSince > maxOfflineMs) {
@@ -595,9 +634,7 @@ export class GameEngine extends EventEmitter {
 
     const onlineHumans = [...this.humans.values()].filter(x => x.connected).length;
     if (onlineHumans === 0 && (this.game || this.round)) {
-      this.autoPaused = true;
-      this.auto = null;
-      this.emit('stop-bots');
+      this.scheduleNoHumanGracePause();
     } else {
       this.checkRoundCompletionAfterPlayerChange(playerId, true);
     }
@@ -1155,6 +1192,7 @@ export class GameEngine extends EventEmitter {
   toggleAutoPause(actorId, paused) {
     this.assertHost(actorId);
     this.autoPaused = Boolean(paused);
+    this.pausedByNoHumans = false;
     if (this.autoPaused) {
       this.auto = null;
     } else if (!this.auto && this.round?.phase === 'ended' && !this.matchOver()) {

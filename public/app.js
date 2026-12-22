@@ -1298,14 +1298,15 @@ addEventListener('keydown', e => {
   }
 });
 
-// ===== WebSocket 連線、5 秒呼吸心跳與自動重連 =====
+// ===== WebSocket 連線、背景分頁友善呼吸心跳與無縫重連 =====
 let reconnectTimer = null;
 let heartbeatTimer = null;
-let lastServerPong = 0;
+let awaitingPongSince = 0;
 
 function stopHeartbeat() {
   clearInterval(heartbeatTimer);
   heartbeatTimer = null;
+  awaitingPongSince = 0;
 }
 
 function connectWs() {
@@ -1319,22 +1320,28 @@ function connectWs() {
 
   ws.addEventListener('open', () => {
     S.connected = true;
-    lastServerPong = Date.now();
+    awaitingPongSince = 0;
     clearTimeout(reconnectTimer);
     stopHeartbeat();
-    // 每 5 秒送一次應用層呼吸訊號，超過 15 秒沒收到伺服器回應就主動重連
+    // 僅在前台分頁時送應用層 ping；切到背景時交由瀏覽器底層自動回覆伺服器原生 WS ping，絕不誤殺連線！
     heartbeatTimer = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
-      if (Date.now() - lastServerPong > 15_000) {
+      if (document.visibilityState === 'hidden') {
+        awaitingPongSince = 0;
+        return;
+      }
+      if (awaitingPongSince && Date.now() - awaitingPongSince > 12_000) {
+        awaitingPongSince = 0;
         try { ws.close(4000, 'Heartbeat timeout'); } catch { /* ignore */ }
         return;
       }
+      if (!awaitingPongSince) awaitingPongSince = Date.now();
       sendWs({ type: 'ping' });
-    }, 5_000);
+    }, 8_000);
   });
 
   ws.addEventListener('message', ev => {
-    lastServerPong = Date.now();
+    awaitingPongSince = 0;
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
 
@@ -1396,12 +1403,19 @@ function connectWs() {
       S.remoteLiveStroke = msg.stroke;
     } else if (msg.type === 'toast') {
       toast(msg.message, msg.level || '');
-    } else if (msg.type === 'error' && (msg.code === 'UNAUTHORIZED' || msg.code === 'KICKED')) {
+    } else if (msg.type === 'error' && msg.code === 'KICKED') {
       localStorage.removeItem('draw_token');
       sessionStorage.removeItem('draw_token');
       S.token = '';
       stopHeartbeat();
       showJoinModal(msg.message || '');
+    } else if (msg.type === 'error' && msg.code === 'UNAUTHORIZED') {
+      // 憑證過期（例如主機重啟或離線太久）：嘗試無縫重連，失敗才跳回加入視窗
+      localStorage.removeItem('draw_token');
+      sessionStorage.removeItem('draw_token');
+      S.token = '';
+      stopHeartbeat();
+      trySilentRejoin(msg.message || '');
     } else if (msg.type === 'error' && msg.code === 'REPLACED') {
       stopHeartbeat();
       toast(msg.message || '此帳號已在其他分頁連線', 'err');
@@ -1413,18 +1427,48 @@ function connectWs() {
     stopHeartbeat();
     if ([1000, 1001, 4001, 4002, 4003].includes(ev.code)) return;
     clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connectWs, 1800);
+    reconnectTimer = setTimeout(connectWs, 1500);
   });
 }
 
-// 重新整理或關閉分頁前主動關閉 WebSocket，避免代理伺服器殘留半開連線
-function closeBeforeUnload() {
+async function trySilentRejoin(fallbackErr = '') {
+  const savedName = (localStorage.getItem('draw_name') || '').trim();
+  if (!savedName) return showJoinModal(fallbackErr);
+  try {
+    const res = await fetch('/api/join', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: savedName, color: selectedColor }),
+    });
+    if (!res.ok) return showJoinModal(fallbackErr);
+    const data = await res.json();
+    S.token = data.token;
+    localStorage.setItem('draw_token', data.token);
+    sessionStorage.setItem('draw_token', data.token);
+    connectWs();
+  } catch {
+    showJoinModal(fallbackErr);
+  }
+}
+
+// 切回分頁時立即檢查連線：活著就送一次 ping 同步，斷了就立刻無縫重連（不會多生分身）
+document.addEventListener('visibilitychange', () => {
+  if (REPLAY_URL || document.visibilityState !== 'visible') return;
+  if (!S.token) return;
+  if (S.ws && S.ws.readyState === WebSocket.OPEN) {
+    awaitingPongSince = Date.now();
+    sendWs({ type: 'ping' });
+  } else if (!S.ws || S.ws.readyState === WebSocket.CLOSED) {
+    connectWs();
+  }
+});
+
+// 僅在真的重新整理／關閉分頁時才關閉 WebSocket（不綁 pagehide，避免手機切分頁／切 App 誤斷）
+window.addEventListener('beforeunload', () => {
   if (S.ws && S.ws.readyState === WebSocket.OPEN) {
     try { S.ws.close(1001, 'Page unload'); } catch { /* ignore */ }
   }
-}
-window.addEventListener('pagehide', closeBeforeUnload);
-window.addEventListener('beforeunload', closeBeforeUnload);
+});
 
 // ===== 加入房間彈窗 =====
 let selectedColor = localStorage.getItem('draw_color') || AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];

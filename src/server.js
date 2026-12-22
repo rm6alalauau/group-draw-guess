@@ -562,17 +562,17 @@ wss.on('connection', (ws, req) => {
 // 100ms 遊戲倒數與自動流程
 setInterval(() => engine.tick(), 100);
 
-// WebSocket 呼吸心跳巡檢（每 5 秒檢查，超過 12 秒無任何回應／ping／pong 立即踢斷殭屍連線）
+// WebSocket 呼吸心跳巡檢（每 15 秒送原生 ping；瀏覽器背景分頁會自動回 pong，超過 40 秒完全失聯才判定斷線）
 setInterval(() => {
   const now = Date.now();
   for (const ws of wss.clients) {
-    if (now - (ws.lastHeartbeat || 0) > 12_000) {
+    if (now - (ws.lastHeartbeat || 0) > 40_000) {
       ws.terminate();
       continue;
     }
     try { ws.ping(); } catch { /* ignore */ }
   }
-}, 5_000);
+}, 15_000);
 
 server.listen(PORT, HOST, () => {
   console.log(`\n🎨 群組你畫我猜已啟動！`);
