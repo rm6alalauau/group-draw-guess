@@ -20,7 +20,7 @@ function getGeminiClient() {
 
 // ===== 動態查詢各廠商 API 可調用模型清單（排除停用舊版與非繪畫／非對話專用模型） =====
 const EXCLUDE_GEMINI_RE = /(embedding|aqa|imagen|veo|lyria|tts|transcribe|decision|robotics|native-audio|live|image|learnlm|nano-banana|genie|omni|gemini-1\.|gemini-2\.0|gemini-2\.5|gemini-4-argon|gemini-pro-vision|-exp$)/i;
-const EXCLUDE_OPENAI_RE = /(embedding|tts|whisper|dall-e|moderation|audio|realtime|transcribe|sora|babbage|davinci|image|search|codex|instruct|deep-research|computer-use|diarize|gpt-3\.5|^ft:|preview-0)/i;
+const EXCLUDE_OPENAI_RE = /(embedding|tts|whisper|dall-e|moderation|audio|realtime|transcribe|sora|babbage|davinci|image|search|codex|instruct|deep-research|computer-use|diarize|healthcare|gpt-3\.5|^ft:|preview-0)/i;
 // 排除不支援看圖（Vision）或已過時的純文字舊版 OpenAI 模型
 const EXCLUDE_OPENAI_NON_VISION_RE = /^(gpt-4$|gpt-4-0|gpt-4-1106|gpt-4-32k|gpt-4-turbo-preview|o1-mini|o1-preview|o3-mini)/i;
 // 排除冗餘日期快照（例如 gpt-4o-2024-08-06、gpt-4.1-2025-04-14、gpt-4-0613）

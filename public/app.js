@@ -634,7 +634,8 @@ function updateSpeech(evs, t) {
       mobileLines.push(`<div class="m-bubble" style="--c:${p.color}">${esc(p.name)}：${esc(event.text)}</div>`);
     }
   }
-  const showMobile = window.innerWidth <= 900 && mobileLines.length > 0;
+  // 聊天室就在畫板下方時不疊泡泡，免得擋住正在畫的地方；切到其他分頁才顯示
+  const showMobile = window.innerWidth <= 900 && S.mobileTab !== 'chat' && mobileLines.length > 0;
   $('#mobile-speech').classList.toggle('hidden', !showMobile);
   if (showMobile) setEl('#mobile-speech', mobileLines.slice(-2).join(''), true);
 }
