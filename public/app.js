@@ -573,9 +573,9 @@ function playersHtml(r, ph, evs, total, delta) {
       <div class="pinfo">
         <div class="pname" title="${esc(p.name)}">${esc(p.name)}${meTag}${crown}</div>
         <div class="pmodel">${esc(subtitle)}</div>
+        <div class="speech-bubble" hidden></div>
         <div class="pbottom">${status}<div class="pscore">${plus}${total[p.id] ?? 0}</div></div>
       </div>
-      <div class="speech-bubble" hidden><span></span></div>
     </div>`;
   }).join('');
 }
@@ -594,9 +594,7 @@ function updateSpeech(evs, t) {
       if (bubble) {
         bubble.hidden = !event;
         card.classList.toggle('talking', Boolean(event));
-        if (event && bubble.firstElementChild.textContent !== event.text) {
-          bubble.firstElementChild.textContent = event.text;
-        }
+        if (event && bubble.textContent !== event.text) bubble.textContent = event.text;
       }
     }
     if (event) {
@@ -619,6 +617,7 @@ function feedHtml(r, e) {
     case 'start': return `<div class="sys">第 ${rNo} 輪開始 · <b>${esc(p.name)}</b> 作畫</div>`;
     case 'say': return msg('', '', e.text);
     case 'guess': return msg('guess', '', e.text);
+    case 'hurry': return `<div class="sys">真人都猜中了，剩 ${e.seconds} 秒留給 AI</div>`;
     case 'correct': return `<div class="sys ok">${icon('check')} ${esc(p.name)} 猜對了！+${e.points} 分</div>`;
     case 'end': {
       const reason = { all: '全員猜對', time: '時間到', host: '房主結束', drawer: '畫手離開或無法作畫' }[e.reason] || '本輪結束';
@@ -662,6 +661,14 @@ function renderVendorCard(providerKey) {
   </div>`;
 }
 
+const AI_LEVEL_LABELS = {
+  easy: '禮讓：真人幾乎都猜完才出手',
+  normal: '平衡：圖畫得差不多了才開始猜',
+  hard: '全力：看到線條就搶答',
+};
+const aiLevelOptions = current => Object.entries(AI_LEVEL_LABELS)
+  .map(([k, label]) => `<option value="${k}" ${current === k ? 'selected' : ''}>${label}</option>`).join('');
+
 function buildLobbyOverlayHtml() {
   const st = S.settings;
   if (!st) return '<div class="card"><h2>載入房間中…</h2></div>';
@@ -700,6 +707,7 @@ function buildLobbyOverlayHtml() {
         <div class="lobby-block"><label class="lbl">AI 參賽選手</label><div><b>${esc(botNames)}</b></div></div>
         <div class="lobby-block"><label class="lbl">每輪作畫時間</label><div><b>${st.roundSeconds} 秒</b></div></div>
         <div class="lobby-block"><label class="lbl">作答方式</label><div><b>聊天即猜題（不限次數）</b></div></div>
+        <div class="lobby-block"><label class="lbl">AI 猜題節奏</label><div><b>${esc(AI_LEVEL_LABELS[st.aiLevel] || '')}</b></div></div>
       </div>
     </div>`;
   }
@@ -746,11 +754,17 @@ function buildLobbyOverlayHtml() {
       </div>
     </div>
 
-    <div class="lobby-block">
-      <label class="lbl">每輪作畫秒數</label>
-      <select id="lobby-seconds">
-        ${[45, 60, 75, 90, 120].map(sec => `<option value="${sec}" ${st.roundSeconds === sec ? 'selected' : ''}>${sec} 秒</option>`).join('')}
-      </select>
+    <div class="lobby-grid">
+      <div class="lobby-block">
+        <label class="lbl">每輪作畫秒數</label>
+        <select id="lobby-seconds">
+          ${[45, 60, 75, 90, 120].map(sec => `<option value="${sec}" ${st.roundSeconds === sec ? 'selected' : ''}>${sec} 秒</option>`).join('')}
+        </select>
+      </div>
+      <div class="lobby-block">
+        <label class="lbl">AI 猜題節奏</label>
+        <select data-ai-level>${aiLevelOptions(st.aiLevel)}</select>
+      </div>
     </div>
 
     <div class="lobby-block">
@@ -919,6 +933,7 @@ function updateDrawerPanel() {
     $('#drawer-panel [data-host="force_start"]').disabled = ph !== 'ready';
     $('#drawer-panel [data-host="end_round"]').disabled = ph !== 'drawing';
     $('#btn-auto').textContent = S.autoPaused ? '恢復自動' : '暫停自動';
+    setEl('#panel-ai-level', aiLevelOptions(S.settings?.aiLevel), true);
 
     const otherHumans = S.players.filter(p => p.human && p.connected !== false && p.id !== S.you);
     const selHtml = otherHumans.length
@@ -993,6 +1008,16 @@ function updateDrawerPanel() {
 let feedKey = '';
 let feedLast = 0;
 let feedCount = 0;
+// 智慧自動捲動：玩家往上翻舊紀錄時才停止跟著捲。要記住狀態而不是每次量距離，
+// 否則手機輪到自己畫、工具列把聊天室擠矮之後，就會誤判成「正在翻舊紀錄」而不再捲動
+let feedStick = true;
+{
+  const feedEl = $('#feed');
+  feedEl.addEventListener('scroll', () => {
+    feedStick = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 64;
+  }, { passive: true });
+  new ResizeObserver(() => { if (feedStick) feedEl.scrollTop = feedEl.scrollHeight; }).observe(feedEl);
+}
 // 聊天室只補新增的訊息。以前每則訊息都重建全部 300 則，人一多手機就會卡到畫圖
 function updateFeed(r, evs) {
   const items = REPLAY_URL ? evs : S.chatLog;
@@ -1002,8 +1027,7 @@ function updateFeed(r, evs) {
   if (key === feedKey && last === feedLast && (items.length > 0) === (feedCount > 0)) return;
 
   const feedEl = $('#feed');
-  // 智慧自動捲動：只有在原本接近底部時才自動捲到底，避免干擾玩家往上翻閱舊紀錄
-  const nearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 64;
+  const stick = feedStick; // 重建內容時瀏覽器可能先觸發捲動事件，所以先記下來
   const canAppend = key === feedKey && feedCount > 0 && last > feedLast && idOf(items[0]) <= feedLast + 1;
   if (canAppend) {
     feedEl.insertAdjacentHTML('beforeend', items.filter(e => idOf(e) > feedLast).map(e => feedHtml(r, e)).join(''));
@@ -1016,7 +1040,7 @@ function updateFeed(r, evs) {
   feedKey = key;
   feedLast = last;
   feedCount = items.length;
-  if (nearBottom) feedEl.scrollTop = feedEl.scrollHeight;
+  if (stick) feedEl.scrollTop = feedEl.scrollHeight;
 }
 
 function updateUI() {
@@ -1051,6 +1075,7 @@ function updateUI() {
   setEl('#players', playersHtml(r, ph, evs, total, delta), true);
   updateSpeech(REPLAY_URL ? evs : S.chatLog, t);
 
+  document.body.dataset.phase = ph === 'ended' && S.game?.matchOver ? 'over' : ph;
   const overlayEl = $('#overlay');
   overlayEl.className = ph === 'drawing' ? '' : `show ${ph}`;
   if (ph === 'lobby' && !S.waiting) {
@@ -1404,6 +1429,11 @@ $('#overlay').addEventListener('click', e => {
   }
 });
 
+document.addEventListener('change', e => {
+  if (e.target.matches('[data-ai-level]')) {
+    sendWs({ type: 'update_settings', settings: { aiLevel: e.target.value } });
+  }
+});
 $('#overlay').addEventListener('change', e => {
   const t = e.target;
   if (t.id === 'lobby-theme') {

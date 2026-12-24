@@ -11,6 +11,17 @@ const DRAWER_POINTS = 1;
 const HOST_GRACE_MS = 10_000; // 房主短暫斷線時先保留身分，避免一閃斷就換人
 const DRAWER_AWAY_MS = 15_000; // 畫手離線超過這個時間就結束本輪，不讓全場乾等
 const SEAT_TAKEOVER_MS = 10_000; // 離線超過這個時間，同名者才能接手座位
+const MIX_THEME_ID = 'mix'; // 把所有題庫合在一起的虛擬主題
+// AI 猜題節奏。share：本輪時間過了這個比例才開始看圖猜；humans：或是這個比例的真人已經猜中；maxGuesses：每輪最多猜幾次
+export const AI_PACE = {
+  easy: { share: 0.65, humans: 1, maxGuesses: 2 },
+  normal: { share: 0.4, humans: 0.5, maxGuesses: 3 },
+  hard: { share: 0, humans: 0, maxGuesses: 4 },
+};
+const HURRY_MS = 20_000; // 真人都猜中後，最多再留這麼久給 AI
+const MAX_ACTIONS = 1500; // 每輪筆畫上限；復原與清空另外多留一些，到頂了也按得動
+const CHAT_WINDOW_MS = 3000;
+const CHAT_WINDOW_MAX = 6; // 3 秒內最多幾句
 const CLIENT_EVENT_TYPES = new Set(['start', 'correct', 'end']); // 聊天內容走 chatLog，不重複傳
 
 const AVATAR_COLORS = [
@@ -24,25 +35,35 @@ const secs = ms => Math.round(ms / 100) / 10;
 const shuffle = arr => arr.map(v => [Math.random(), v]).sort((a, b) => a[0] - b[0]).map(v => v[1]);
 
 // 純繁體中文正規化：去除空白、標點符號與常見繁體量詞前綴（不做簡繁轉換）
+const bareText = s => String(s ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
 export function normalizeAnswer(s) {
-  return String(s ?? '')
-    .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]/gu, '')
+  return bareText(s)
     .replace(/^(一隻|一頭|一條|一匹|一個|一顆|一杯|一碗|一盤|一張|一把|一輛|一台|一座|是)/, '');
+}
+
+// 大家猜題常帶語氣：「是不是蛋糕」「蛋糕嗎」「我猜蛋糕啦」。只拿掉輸入的頭尾語氣詞再比一次，
+// 答案本身不動，所以「酒吧」「哈哈鏡」這類題目不受影響
+const GUESS_LEAD_RE = /^(我覺得|我猜|感覺|看起來|好像|應該|可能|難道|該不會|會不會|不會|一定|絕對|肯定|答案|這個|那個|這|那|就|像|正在|在|是不是|是|喔|啊|欸|ㄟ|哈)+/;
+const GUESS_TAIL_RE = /(是不是|對不對|對吧|對嗎|是嗎|嗎|吧|啊|呀|呢|喔|哦|噢|啦|耶|欸|齁|嘛|ㄅ|ㄇ|ㄚ|w|哈|笑死|xd)+$/;
+export function guessForms(text) {
+  const base = bareText(text);
+  const noTail = base.replace(GUESS_TAIL_RE, '');
+  const forms = [base, noTail, base.replace(GUESS_LEAD_RE, ''), noTail.replace(GUESS_LEAD_RE, '')];
+  return [...new Set(forms.flatMap(f => [f, normalizeAnswer(f)]).filter(Boolean))];
 }
 
 // Gartic 風格「很接近了！」判斷（僅私密提示答題者本人，不洩露答案）
 export function isCloseGuess(inputNorm, candidates) {
-  if (!inputNorm || [...inputNorm].length < 2) return false;
+  if (!inputNorm) return false;
   const inChars = [...inputNorm];
   for (const raw of candidates) {
     const target = normalizeAnswer(raw);
     if (!target || target === inputNorm) continue;
     const tChars = [...target];
     if (tChars.length < 2) continue;
-    if (tChars.length >= 3 && inChars.length >= 2 && (target.includes(inputNorm) || inputNorm.includes(target))) {
-      return true;
-    }
+    if (inputNorm.includes(target)) return true; // 話裡已經有答案，只是夾在別的字中間
+    if (inChars.length < 2) continue;
+    if (tChars.length >= 3 && target.includes(inputNorm)) return true;
     if (Math.abs(inChars.length - tChars.length) <= 1) {
       let i = 0, j = 0, diffs = 0;
       while (i < inChars.length && j < tChars.length) {
@@ -116,6 +137,7 @@ export class GameEngine extends EventEmitter {
       roundSeconds: clamp(Number(process.env.ROUND_SECONDS) || 75, 30, 180),
       totalRounds: 0, // 0 代表自動依參賽人數 × 2
       maxGuesses: 0, // 不限次數（聊天與猜題合一；AI Bot 內部仍有單輪上限防浪費額度）
+      aiLevel: Object.hasOwn(AI_PACE, process.env.AI_LEVEL) ? process.env.AI_LEVEL : 'normal',
       breakSeconds: clamp(Number(process.env.BREAK_SECONDS) || 8, 3, 20),
       readySeconds: clamp(Number(process.env.READY_SECONDS) || 4, 2, 10),
       chooseSeconds: clamp(Number(process.env.CHOOSE_SECONDS) || 15, 8, 30),
@@ -143,7 +165,7 @@ export class GameEngine extends EventEmitter {
     this.staticVer = crypto.randomBytes(4).toString('hex');
     this.opIds = new Set(); // 本輪已收過的 clientOpId（斷線補送時去重）
     this.kickedTokens = new Set();
-    this.lastChatAt = new Map(); // playerId -> timestamp（防連點洗版）
+    this.chatTimes = new Map(); // playerId -> { text, at: [] }（防連點與洗版）
     this._saveRoundTimer = null;
     this._saveSeq = 0;
     this._noHumanTimer = null; // 全員離線寬限計時器（35 秒後才自動暫停）
@@ -151,6 +173,7 @@ export class GameEngine extends EventEmitter {
     this.pausedByHalt = false;
     this.waitingForPlayers = false; // 比賽中人數不足 2 人，等人加入後自動繼續
     this.historyGames = this.scanRecentReplays();
+    this.recentWords = this.scanRecentWords(); // 最近幾場出過的題目（越後面越新），抽題時盡量避開
   }
 
   loadThemes() {
@@ -165,13 +188,34 @@ export class GameEngine extends EventEmitter {
             id,
             name: data.name,
             description: data.description || '',
-            words: data.words.map(w => ({ word: String(w.word).trim(), alias: Array.isArray(w.alias) ? w.alias : [] })),
+            words: data.words.map(w => ({
+              word: String(w.word).trim(),
+              alias: Array.isArray(w.alias) ? w.alias : [],
+              near: Array.isArray(w.near) ? w.near : [], // 猜這些不算對，但會提示「很接近了」
+            })),
           });
         }
       } catch (err) {
         console.error(`載入題庫失敗 ${file}:`, err.message);
       }
     }
+    if (map.size < 2) return map;
+
+    // 大混合：不透露類別，猜手只知道字數（AI 靠「主題＋字數」縮小範圍的優勢也會變小）
+    const mixed = new Map();
+    for (const t of map.values()) {
+      for (const w of t.words) {
+        const same = mixed.get(w.word);
+        if (!same) mixed.set(w.word, { ...w });
+        else same.alias = [...new Set([...same.alias, ...w.alias])];
+      }
+    }
+    map.set(MIX_THEME_ID, {
+      id: MIX_THEME_ID,
+      name: '大混合',
+      description: '所有題庫混在一起，猜手看不到類別，最考驗畫功也最不容易重複',
+      words: [...mixed.values()],
+    });
     return map;
   }
 
@@ -217,6 +261,21 @@ export class GameEngine extends EventEmitter {
       } catch { /* ignore */ }
     }
     return list;
+  }
+
+  scanRecentWords() {
+    const words = [];
+    let dirs = [];
+    try {
+      dirs = fs.readdirSync(this.logDir).filter(d => /^\d{8}-/.test(d)).sort().slice(-30);
+    } catch { /* 還沒有紀錄 */ }
+    for (const dir of dirs) {
+      try {
+        const g = JSON.parse(fs.readFileSync(path.join(this.logDir, dir, 'game.json'), 'utf8'));
+        words.push(...(g.usedWords || []));
+      } catch { /* 略過壞掉或空的紀錄 */ }
+    }
+    return words;
   }
 
   refreshReplays() {
@@ -312,6 +371,40 @@ export class GameEngine extends EventEmitter {
     if (this.round?.phase !== 'drawing') return false;
     const guessers = this.activePlayers().filter(p => p.id !== this.round.drawer);
     return guessers.length > 0 && guessers.every(p => this.round.guesses[p.id]?.rank > 0);
+  }
+
+  // 還在場、不是畫手的真人，以及其中已經猜中的人數
+  humanGuessers() {
+    const list = this.activePlayers().filter(p => p.human && p.id !== this.round.drawer);
+    return { total: list.length, correct: list.filter(p => this.round.guesses[p.id]?.rank > 0).length };
+  }
+
+  // AI 可以開始猜了嗎？圖還沒畫完就被 AI 猜走會很掃興，所以依節奏設定讓真人先有機會：
+  // 夠多真人猜中了，或時間過了一定比例（畫手還在動筆就再多等一下）才開放。
+  // skew 讓每位 AI 的時機略有不同，不會同一秒一起搶答
+  aiGuessOpen(skew = 0) {
+    const r = this.round;
+    if (r?.phase !== 'drawing') return false;
+    const pace = AI_PACE[this.settings.aiLevel];
+    if (!pace.share) return true;
+    const now = Date.now();
+    const { total, correct } = this.humanGuessers();
+    if (total && correct >= Math.ceil(total * pace.humans)) return true;
+    const passed = (now - r.startAt) / (r.roundSeconds * 1000) - skew;
+    const lastEnd = r.actions.at(-1)?.end ?? now;
+    const stillDrawing = Boolean(this.liveStroke) || now - lastEnd < 3000;
+    if (!total && !stillDrawing && passed >= 0.2) return true; // 沒有真人在猜，圖畫好就可以猜
+    return passed >= pace.share + (stillDrawing ? 0.15 : 0);
+  }
+
+  // 真人都猜中、只剩 AI 還沒猜到：縮短剩餘時間，不讓大家乾等
+  hurryIfOnlyAiLeft() {
+    const { total, correct } = this.humanGuessers();
+    if (!total || correct < total) return;
+    const endAt = Date.now() + HURRY_MS;
+    if (this.round.endAt - endAt < 3000) return;
+    this.round.endAt = endAt;
+    this.addEvent({ type: 'hurry', seconds: HURRY_MS / 1000 });
   }
 
   getPlayerById(id) {
@@ -564,6 +657,7 @@ export class GameEngine extends EventEmitter {
       s.maxGuesses = r.maxGuesses;
       s.guessesLeft = r.maxGuesses === 0 ? 99 : Math.max(0, r.maxGuesses - g.count);
       s.youGuessedRight = Boolean(g.rank);
+      s.aiGuessOpen = this.aiGuessOpen();
     }
 
     if (r.phase === 'ended') s.word = r.word;
@@ -586,7 +680,7 @@ export class GameEngine extends EventEmitter {
       ready: '本輪準備倒數中，請呼叫 /api/state?wait=1 等候正式開局',
       drawing: isDrawer
         ? `你是畫手！題目是「${r.word}」，請用 POST /api/draw 提交筆畫（嚴禁寫字）。feed 是大家的聊天，有人找你說話時可用 POST /api/say 簡短回應`
-        : '你是猜手！等 hasInk=true 時下載 GET /api/canvas.png 看圖，再用 POST /api/guess 猜繁體中文答案。feed 是大家的聊天，可當線索，有人找你說話時可用 POST /api/say 簡短回應',
+        : '你是猜手！等 hasInk=true 時下載 GET /api/canvas.png 看圖（拿不到二進位圖檔就改用 /api/canvas.b64，回傳 JSON 的 base64 欄位），再用 POST /api/guess 猜繁體中文答案。aiGuessOpen=false 代表房主希望 AI 先讓真人猜，請等它變成 true 再送出答案。feed 是大家的聊天，可當線索，有人找你說話時可用 POST /api/say 簡短回應',
       ended: s.matchOver
         ? `整場比賽已結束！答案是「${r.word}」`
         : `本輪結束，答案是「${r.word}」。請呼叫 /api/state?wait=1&gameId=${base.gameId}&afterRound=${r.no} 等待下一輪`,
@@ -683,7 +777,7 @@ export class GameEngine extends EventEmitter {
       this.clientIdToHumanId.delete(h.clientId);
     }
     this.humans.delete(id);
-    this.lastChatAt.delete(id);
+    this.chatTimes.delete(id);
   }
 
   pruneOfflineHumans(now = Date.now()) {
@@ -998,6 +1092,8 @@ export class GameEngine extends EventEmitter {
   // ===== 大廳設定 =====
   updateSettings(actorId, patch) {
     this.assertHost(actorId);
+    if (Object.hasOwn(AI_PACE, patch.aiLevel)) this.settings.aiLevel = patch.aiLevel; // 隨時可調，當輪就生效
+    if (Object.keys(patch).every(k => k === 'aiLevel')) return this.emitBroadcast();
     if (this.round?.phase === 'drawing') fail('本輪進行中無法修改設定，請等本輪結束');
 
     if (patch.themeId !== undefined) {
@@ -1037,6 +1133,17 @@ export class GameEngine extends EventEmitter {
     if (!this.game) return [];
     const used = new Set(this.game.usedWords);
     return this.game.wordList.filter(w => !used.has(w.word));
+  }
+
+  // 隨機抽 n 題，優先挑最近幾場沒出過的；都出過了才從最久以前的開始用
+  pickWords(n) {
+    const list = this.game.wordList;
+    const known = new Set(list.map(w => w.word));
+    const recent = this.recentWords.filter(w => known.has(w)).slice(-Math.floor(list.length * 0.6));
+    const age = new Map(recent.map((w, i) => [w, i + 1]));
+    return shuffle(this.wordPool())
+      .sort((a, b) => (age.get(a.word) || 0) - (age.get(b.word) || 0))
+      .slice(0, n);
   }
 
   matchOver() {
@@ -1148,7 +1255,7 @@ export class GameEngine extends EventEmitter {
       totals,
       rounds: [],
       usedWords: [],
-      wordList: theme.words.map(w => ({ word: w.word, alias: w.alias ?? [] })),
+      wordList: theme.words.map(w => ({ word: w.word, alias: w.alias ?? [], near: w.near ?? [] })),
     };
     this.round = null;
     this.auto = null;
@@ -1190,7 +1297,7 @@ export class GameEngine extends EventEmitter {
       || poolDrawers.reduce((a, b) => ((lastDrawn.get(b.id) || 0) < (lastDrawn.get(a.id) || 0) ? b : a));
 
     const candidates = drawerObj.human
-      ? shuffle(this.wordPool()).slice(0, 3).map(w => w.word)
+      ? this.pickWords(3).map(w => w.word)
       : [];
 
     this.liveStroke = null;
@@ -1262,17 +1369,17 @@ export class GameEngine extends EventEmitter {
     if (!this.round || this.round.phase !== 'ready') return;
     let entry = wordEntry;
     if (!entry) {
-      const pool = this.wordPool();
-      if (!pool.length) {
+      [entry] = this.pickWords(1);
+      if (!entry) {
         this.auto = null;
         this.emitBroadcast();
         return;
       }
-      entry = pool[crypto.randomInt(pool.length)];
     }
 
     this.round.word = entry.word;
     this.round.alias = entry.alias ?? [];
+    this.round.near = entry.near ?? [];
     this.round.phase = 'drawing';
     this.round.startAt = Date.now();
     this.round.endAt = this.round.startAt + this.round.roundSeconds * 1000;
@@ -1280,6 +1387,8 @@ export class GameEngine extends EventEmitter {
     this.liveStroke = null;
 
     this.game.usedWords.push(this.round.word);
+    this.recentWords.push(this.round.word);
+    if (this.recentWords.length > 2000) this.recentWords.splice(0, 1000);
     this.saveGame();
     this.addEvent({ type: 'start', player: this.round.drawer, roundNo: this.round.no });
 
@@ -1382,12 +1491,14 @@ export class GameEngine extends EventEmitter {
     e.id = this.round.events.length + 1;
     e.at = Date.now();
     this.round.events.push(e);
-    this.appendChatLog(e);
+    const logged = this.appendChatLog(e);
     this.saveRound(false); // 聊天密集時合併寫檔，開局與結束才立即落盤
-    return e;
+    return logged;
   }
 
-  mask(text, withCandidates = false) {
+  // insider：知道答案的人（畫手、已猜對的人）說的話。還在猜的人隨口說到單字答案或別名
+  // （例如答案「馬」時說「馬上」）不遮，否則星號反而會告訴大家答案是哪個字
+  mask(text, { withCandidates = false, insider = false } = {}) {
     // 答案公布後就不用再遮了
     if (!this.round || this.round.phase === 'ended') return String(text);
     const words = [
@@ -1395,7 +1506,7 @@ export class GameEngine extends EventEmitter {
       ...(this.round.alias || []),
       ...(withCandidates ? (this.round.candidates || []) : []),
     ]
-      .filter(Boolean)
+      .filter(w => w && (insider || [...w].length > 1))
       .sort((a, b) => b.length - a.length);
 
     let out = String(text);
@@ -1408,9 +1519,15 @@ export class GameEngine extends EventEmitter {
     return out;
   }
 
-  isCorrectAnswer(normalizedInput) {
-    return Boolean(normalizedInput)
-      && [this.round.word, ...(this.round.alias || [])].some(w => normalizeAnswer(w) === normalizedInput);
+  isCorrectAnswer(text) {
+    const answers = new Set([this.round.word, ...(this.round.alias || [])].map(normalizeAnswer));
+    return guessForms(text).some(f => answers.has(f));
+  }
+
+  isNearAnswer(text) {
+    const near = (this.round.near || []).map(normalizeAnswer);
+    const answers = [this.round.word, ...(this.round.alias || [])];
+    return guessForms(text).some(f => near.includes(f) || isCloseGuess(f, answers));
   }
 
   // 記錄答對、給分，全員答對就結束本輪
@@ -1427,8 +1544,12 @@ export class GameEngine extends EventEmitter {
       points,
       drawerPoints: DRAWER_POINTS,
     });
-    if (this.allGuessersCorrect()) this.endRoundInternal('all', true);
-    else this.emitBroadcast();
+    if (this.allGuessersCorrect()) {
+      this.endRoundInternal('all', true);
+    } else {
+      this.hurryIfOnlyAiLeft();
+      this.emitBroadcast();
+    }
     return { correct: true, rank: g.rank, points, message: `猜對了！第 ${g.rank} 位答對，+${points} 分` };
   }
 
@@ -1451,30 +1572,30 @@ export class GameEngine extends EventEmitter {
     g.count++;
     const left = limit > 0 ? limit - g.count : -1;
 
-    if (this.isCorrectAnswer(normalizeAnswer(text))) return this.scoreCorrect(playerId, text);
+    if (this.isCorrectAnswer(text)) return this.scoreCorrect(playerId, text);
 
-    const shown = this.mask(text, false);
+    const close = this.isNearAnswer(text);
+    const shown = this.mask(text);
     this.addEvent({ type: 'guess', player: playerId, text: shown });
     this.emitBroadcast();
 
-    const msg = limit === 0
-      ? ''
-      : left > 0
-        ? `不對喔，還剩 ${left} 次機會`
-        : '不對喔，本輪猜題次數已用完';
-    return { correct: false, guessesLeft: left, message: msg };
+    let msg = close ? '很接近了！再調整一下字詞～' : '';
+    if (limit > 0 && left === 0) msg = '不對喔，本輪猜題次數已用完';
+    else if (limit > 0 && !close) msg = `不對喔，還剩 ${left} 次機會`;
+    return { correct: false, close, guessesLeft: left, message: msg };
   }
 
   say(playerId, rawText) {
     const text = String(rawText ?? '').trim().slice(0, 80);
     if (!text) fail('發言內容不能為空');
-    const shown = this.round ? this.mask(text, playerId === this.round.drawer) : text;
-    if (this.round) {
-      this.addEvent({ type: 'say', player: playerId, text: shown });
-    } else {
-      this.appendChatLog({ type: 'say', player: playerId, text: shown });
-    }
+    const isDrawer = playerId === this.round?.drawer;
+    const insider = isDrawer || Boolean(this.round?.guesses[playerId]?.rank);
+    const shown = this.round ? this.mask(text, { withCandidates: isDrawer, insider }) : text;
+    const entry = this.round
+      ? this.addEvent({ type: 'say', player: playerId, text: shown })
+      : this.appendChatLog({ type: 'say', player: playerId, text: shown });
     this.emitBroadcast();
+    if (this.round?.phase !== 'drawing' && this.humans.has(playerId)) this.emit('idle-chat', entry);
     return { ok: true, text: shown };
   }
 
@@ -1483,13 +1604,13 @@ export class GameEngine extends EventEmitter {
     const text = String(rawText ?? '').trim().slice(0, 80);
     if (!text) fail('請輸入內容');
 
-    // 防連點洗版節流（150ms）
+    // 按鈕連點送出同一句只算一次；連續搶答不擋，真的洗版才擋（並且告訴他）
     const nowMs = Date.now();
-    const prevAt = this.lastChatAt.get(playerId) || 0;
-    if (nowMs - prevAt < 150) {
-      return { throttled: true };
-    }
-    this.lastChatAt.set(playerId, nowMs);
+    const last = this.chatTimes.get(playerId) || { text: '', at: [] };
+    if (text === last.text && nowMs - last.at.at(-1) < 400) return { throttled: true };
+    const recent = last.at.filter(t => nowMs - t < CHAT_WINDOW_MS);
+    if (recent.length >= CHAT_WINDOW_MAX) fail('打太快了，休息一下再送～', 429);
+    this.chatTimes.set(playerId, { text, at: [...recent, nowMs] });
 
     if (this.round && this.round.phase === 'drawing' && playerId !== this.round.drawer) {
       if (!this.round.guesses[playerId]) {
@@ -1497,15 +1618,14 @@ export class GameEngine extends EventEmitter {
       }
       const g = this.round.guesses[playerId];
       if (!g.rank) {
-        const normalizedInput = normalizeAnswer(text);
-        if (this.isCorrectAnswer(normalizedInput)) {
+        if (this.isCorrectAnswer(text)) {
           g.count++;
           return this.scoreCorrect(playerId, text);
         }
         // 未猜中：直接當一般聊天送出（同時顯示頭像氣泡，且自動防劇透打碼）
         g.count++;
-        const close = isCloseGuess(normalizedInput, [this.round.word, ...(this.round.alias || [])]);
-        const shown = this.mask(text, false);
+        const close = this.isNearAnswer(text);
+        const shown = this.mask(text);
         this.addEvent({ type: 'say', player: playerId, text: shown });
         this.emitBroadcast();
         return { correct: false, close };
@@ -1604,7 +1724,8 @@ export class GameEngine extends EventEmitter {
     if (!this.round || this.round.phase !== 'drawing') fail('目前不在作畫階段');
     if (playerId !== this.round.drawer) fail('你不是本輪畫手', 403);
     if (!Array.isArray(actions) || !actions.length) fail('筆畫清單不能為空');
-    if (this.round.actions.length >= 600) fail('本輪筆畫數已達上限（600 筆）');
+    const onlyEdits = actions.every(a => a?.tool === 'undo' || a?.tool === 'clear');
+    if (this.round.actions.length >= MAX_ACTIONS + (onlyEdits ? 200 : 0)) fail(`本輪筆畫數已達上限（${MAX_ACTIONS} 筆）`);
 
     const player = this.getPlayerById(playerId);
     const isHuman = Boolean(player?.human);
@@ -1700,6 +1821,7 @@ export class GameEngine extends EventEmitter {
     if (!isDrawer && this.round.phase !== 'ended') {
       r.word = null;
       r.alias = [];
+      r.near = [];
       r.candidates = [];
     }
     return r;
@@ -1751,6 +1873,7 @@ export class GameEngine extends EventEmitter {
         roundSeconds: this.settings.roundSeconds,
         totalRounds: this.settings.totalRounds,
         maxGuesses: this.settings.maxGuesses,
+        aiLevel: this.settings.aiLevel,
       },
       providers: this.providerStatus,
       selectedBots: this.selectedBots,

@@ -114,11 +114,14 @@ export async function listOpenAIModels(force = false) {
         if (isOfficial || allIds.has(baseId)) continue;
       }
       // 過濾過重昂貴的 pro 深度研究變體（保留一般主線版本）
-      if (/-pro$/i.test(id) && /^(o1|o3|gpt-5)/i.test(id)) continue;
+      if (/-pro$/i.test(id) && /^(o1|o3|gpt-[5-9])/i.test(id)) continue;
       list.push({ id, label: id, created: Number(m?.created) || 0 });
     }
 
     const rankOpenAI = id => {
+      // gpt-6 之後的新世代排最前面，小型版優先（看圖猜詞夠用，又快又省）
+      const next = id.match(/^gpt-([6-9]|\d{2})(?!\d)/i);
+      if (next) return 100 + Number(next[1]) * 10 + (/-mini/i.test(id) ? 5 : 0);
       if (/^gpt-5\.\d+-mini/i.test(id)) return 110;
       if (/^gpt-5\.\d+$/i.test(id)) return 108;
       if (/^gpt-5-mini/i.test(id)) return 105;
@@ -252,6 +255,8 @@ async function callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, 
   return extractJsonObject(extractGeminiOutputText(response));
 }
 
+const noEffortModels = new Set(); // 不支援 reasoning_effort 的模型
+
 async function callOpenAI({ model, systemPrompt, userPrompt, pngBuffer, maxTokens = 4096, signal }) {
   const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey) throw new Error('尚未設定 OPENAI_API_KEY');
@@ -270,7 +275,7 @@ async function callOpenAI({ model, systemPrompt, userPrompt, pngBuffer, maxToken
       ]
     : userPrompt;
 
-  const isReasoning = /^(o1|o3|o4|gpt-5)/i.test(model);
+  const isReasoning = /^(o\d|gpt-([5-9]|\d{2}))/i.test(model) && !noEffortModels.has(model);
   const sendRequest = async withEffort => {
     const timeoutSignal = AbortSignal.timeout(45_000);
     const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
@@ -299,6 +304,7 @@ async function callOpenAI({ model, systemPrompt, userPrompt, pngBuffer, maxToken
   if (!res.ok && isReasoning && res.status === 400) {
     const errPreview = await res.text().catch(() => '');
     if (/reasoning_effort|unsupported/i.test(errPreview)) {
+      noEffortModels.add(model); // 記住，下次就不用先失敗一次
       res = await sendRequest(false);
     } else {
       throw new Error(`OpenAI API 錯誤 (400): ${errPreview.slice(0, 200)}`);

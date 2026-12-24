@@ -2,6 +2,8 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { loadEnv } from './env.js';
@@ -164,7 +166,23 @@ function touchHuman(human) {
   if (!human.connected) engine.setHumanConnected(human.id, true);
 }
 
-function serveStatic(pathname, res) {
+// 前端檔案放記憶體並預先壓縮；沒改過就回 304，手機重新整理不用整包重抓
+const assetCache = new Map();
+function loadAsset(file, stat) {
+  const cached = assetCache.get(file);
+  if (cached?.mtimeMs === stat.mtimeMs) return cached;
+  const raw = fs.readFileSync(file);
+  const asset = {
+    mtimeMs: stat.mtimeMs,
+    raw,
+    gzip: zlib.gzipSync(raw),
+    etag: `"${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 16)}"`,
+  };
+  assetCache.set(file, asset);
+  return asset;
+}
+
+function serveStatic(pathname, req, res) {
   const isReplay = pathname.startsWith('/logs/');
   const base = isReplay ? LOG_DIR : PUBLIC_DIR;
   let rel;
@@ -197,15 +215,26 @@ function serveStatic(pathname, res) {
     }
   }
 
-  if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  if (!stat?.isFile()) {
     res.writeHead(404);
     return res.end('Not found');
   }
 
-  res.writeHead(200, {
-    'content-type': MIME_TYPES[path.extname(file)] || 'application/octet-stream',
-    'cache-control': 'no-store',
-  });
+  const type = MIME_TYPES[path.extname(file)] || 'application/octet-stream';
+  if (!isReplay) {
+    const asset = loadAsset(file, stat);
+    const headers = { 'content-type': type, 'cache-control': 'no-cache', etag: asset.etag, vary: 'accept-encoding' };
+    if (req.headers['if-none-match'] === asset.etag) {
+      res.writeHead(304, headers);
+      return res.end();
+    }
+    const gzip = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+    res.writeHead(200, gzip ? { ...headers, 'content-encoding': 'gzip' } : headers);
+    return res.end(gzip ? asset.gzip : asset.raw);
+  }
+
+  res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' });
   fs.createReadStream(file).on('error', () => res.destroy()).pipe(res);
 }
 
@@ -299,12 +328,16 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, { ok: true, ...result, state: engine.stateForClient(human.id, body.cursor || null) });
     }
 
-    if (url.pathname === '/api/canvas.png' && req.method === 'GET') {
+    // .b64 版給連線會弄壞二進位內容的外部 Agent（例如經文字中繼連進來的）：同一張圖包成 JSON
+    if ((url.pathname === '/api/canvas.png' || url.pathname === '/api/canvas.b64') && req.method === 'GET') {
       const token = url.searchParams.get('token');
       if (!engine.authAnyToken(token)) {
         return sendJson(res, { error: '請先加入房間（token 無效）' }, 401);
       }
       const png = renderCanvasToPng(engine.round?.actions || [], Date.now(), 1.0);
+      if (url.pathname === '/api/canvas.b64') {
+        return sendJson(res, { ok: true, contentType: 'image/png', base64: png.toString('base64') });
+      }
       res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
       return res.end(png);
     }
@@ -395,7 +428,7 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    return serveStatic(url.pathname, res);
+    return serveStatic(url.pathname, req, res);
   } catch (err) {
     const status = err.status || 500;
     if (status >= 500) console.error('[HTTP 錯誤]', err);

@@ -97,7 +97,7 @@
             <button type="button" data-tool="circle_fill" title="實心圓／橢圓（按住 Shift 畫正圓）"><i data-icon="circle_fill"></i></button>
           </div>
           <div class="sep"></div>
-          <div class="tool-group">
+          <div class="tool-group sizes">
             <button type="button" data-size="3" title="極細"><b style="width:4px;height:4px"></b></button>
             <button type="button" data-size="7" title="細"><b style="width:8px;height:8px"></b></button>
             <button type="button" data-size="12" title="中"><b style="width:12px;height:12px"></b></button>
@@ -105,7 +105,7 @@
             <button type="button" data-size="32" title="特粗"><b style="width:21px;height:21px"></b></button>
           </div>
           <div class="sep"></div>
-          <div class="tool-group">
+          <div class="tool-group acts">
             <button type="button" data-act="undo" title="復原上一筆（Ctrl+Z）"><i data-icon="undo"></i></button>
             <button type="button" data-act="clear" title="清空畫布"><i data-icon="trash"></i></button>
           </div>
@@ -156,6 +156,10 @@
           <select id="transfer-select"></select>
           <button type="button" class="btn small" id="btn-transfer">轉移房主</button>
         </div>
+        <label class="host-row">
+          <span class="muted">AI 節奏</span>
+          <select id="panel-ai-level" data-ai-level></select>
+        </label>
       </section>
 
       <section id="admin-section" class="drawer-section">
