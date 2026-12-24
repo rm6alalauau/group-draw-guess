@@ -8,6 +8,7 @@ import { ASSETS } from './assets.js';
 const POLL_MS = 25_000;
 const HTTP_MS = 25_000;
 const HOST_GONE_MS = 40_000; // 這麼久沒有 bridge 來拿資料，就當作房間沒開
+const FIRST_POLL_MS = 5_000; // 剛啟動時 bridge 若還在，幾乎馬上就會來；等這麼久沒來就是沒開
 const MAX_EVENTS = 5000;
 
 const json = (data, status = 200) => Response.json(data, { status, headers: { 'cache-control': 'no-store' } });
@@ -40,6 +41,10 @@ export class Relay {
     const waiters = this.pollWaiters;
     this.pollWaiters = [];
     for (const w of waiters) w();
+  }
+
+  hostGone() {
+    return Date.now() - this.lastPollAt > (this.bridge ? HOST_GONE_MS : FIRST_POLL_MS);
   }
 
   clientIds() {
@@ -106,14 +111,14 @@ export class Relay {
   }
 
   async http(request, url) {
-    if (Date.now() - this.lastPollAt > HOST_GONE_MS) {
-      return json({ error: '房間目前沒有開，請稍後再試' }, 503);
-    }
+    const closed = () => json({ error: '房間目前沒有開，請稍後再試' }, 503);
+    if (this.hostGone()) return closed();
     const reqId = crypto.randomUUID();
     const body = request.method === 'GET' || request.method === 'HEAD' ? null : await request.text();
     const result = await new Promise(resolve => {
       const t = setTimeout(() => resolve(null), HTTP_MS);
-      this.httpWaiters.set(reqId, r => { clearTimeout(t); resolve(r); });
+      const early = setTimeout(() => { if (this.hostGone()) resolve(null); }, FIRST_POLL_MS + 100);
+      this.httpWaiters.set(reqId, r => { clearTimeout(t); clearTimeout(early); resolve(r); });
       this.pushEvent({
         type: 'http',
         reqId,
@@ -126,7 +131,7 @@ export class Relay {
     this.httpWaiters.delete(reqId);
     if (!result) {
       this.events = this.events.filter(e => e.reqId !== reqId); // 沒人在等了，別讓主機晚點才執行
-      return json({ error: '遊戲主機沒有回應，請稍後再試' }, 504);
+      return this.hostGone() ? closed() : json({ error: '遊戲主機沒有回應，請稍後再試' }, 504);
     }
     const payload = result.base64 ? Uint8Array.from(atob(result.body), c => c.charCodeAt(0)) : result.body;
     return new Response(request.method === 'HEAD' ? null : payload, {
