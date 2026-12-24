@@ -59,7 +59,7 @@ function encodePngRgb(width, height, rgba) {
     }
   }
 
-  const compressed = zlib.deflateSync(raw, { level: 6 });
+  const compressed = zlib.deflateSync(raw, { level: 3 });
   return Buffer.concat([
     signature,
     pngChunk('IHDR', ihdr),
@@ -324,20 +324,37 @@ export function hasVisibleInk(actions, atTime = Date.now()) {
   return ink;
 }
 
-export function renderCanvasToPng(actions, atTime = Date.now(), scale = 0.5) {
-  const w = Math.round(CANVAS_W * scale);
-  const h = Math.round(CANVAS_H * scale);
-  const rgba = new Uint8Array(w * h * 4);
-  clearBuffer(rgba);
+// 每一輪（每個 actions 陣列）、每種縮放各留一份已畫好的底圖，下次只補畫新增的筆畫。
+// 否則每位 AI 每次看圖都從第一筆重算，主機慢的時候會讓全房的即時同步一起停住
+const baseCache = new WeakMap(); // actions -> Map<scale, { ids, rgba }>
 
-  const { done, partial } = resolveVisibleActions(actions, atTime);
-  for (const a of done) {
+function renderDone(actions, done, w, h, scale) {
+  const byScale = baseCache.get(actions) || new Map();
+  baseCache.set(actions, byScale);
+  let base = byScale.get(scale);
+  if (!base || base.ids.length > done.length || base.ids.some((id, i) => done[i].id !== id)) {
+    base = { ids: [], rgba: new Uint8Array(w * h * 4) };
+    clearBuffer(base.rgba);
+    byScale.set(scale, base);
+  }
+  const { rgba } = base;
+  for (const a of done.slice(base.ids.length)) {
     if (a.tool === 'clear') clearBuffer(rgba);
     else if (a.tool === 'fill') floodFill(rgba, w, h, a.at[0] * scale, a.at[1] * scale, a.color);
     else if (SHAPE_TOOLS.has(a.tool)) drawShape(rgba, w, h, a, scale);
     else drawStroke(rgba, w, h, a, scale, 1);
   }
+  base.ids = done.map(a => a.id);
+  return rgba;
+}
+
+export function renderCanvasToPng(actions, atTime = Date.now(), scale = 0.5) {
+  const w = Math.round(CANVAS_W * scale);
+  const h = Math.round(CANVAS_H * scale);
+  const { done, partial } = resolveVisibleActions(actions, atTime);
+  let rgba = renderDone(actions, done, w, h, scale);
   if (partial) {
+    rgba = rgba.slice(); // 畫到一半的筆畫不能留在底圖裡
     if (partial.action.tool === 'pen' || partial.action.tool === 'eraser') {
       drawStroke(rgba, w, h, partial.action, scale, partial.progress);
     } else if (SHAPE_TOOLS.has(partial.action.tool)) {

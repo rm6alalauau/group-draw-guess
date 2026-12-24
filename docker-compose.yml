@@ -7,6 +7,10 @@ services:
       - "${PORT:-3000}:3000"
     env_file:
       - .env
+    environment:
+      # 容器內固定用 3000；.env 的 PORT 只決定對外的連接埠
+      PORT: "3000"
+      HOST: 0.0.0.0
     volumes:
       - ./logs:/app/logs
       - ./words:/app/words

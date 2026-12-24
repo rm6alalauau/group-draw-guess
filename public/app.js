@@ -60,6 +60,9 @@ if (!CLIENT_ID) {
   localStorage.setItem('draw_client_id', CLIENT_ID);
 }
 
+// 每個分頁自己的 ID：同分頁重連時伺服器會收掉舊連線，不同分頁則可並存
+const TAB_ID = `tab_${Math.random().toString(36).slice(2, 12)}`;
+
 const S = {
   token: localStorage.getItem('draw_token') || sessionStorage.getItem('draw_token') || '',
   you: null,
@@ -70,6 +73,10 @@ const S = {
   ws: null,
   wsReady: false, // 必須實際收到伺服器的 state／pong 才視為 WS 真實可用（防止代理假連線吃掉按鈕事件）
   intentionalLeave: false,
+  passcode: sessionStorage.getItem('draw_passcode') || '', // 伺服器重啟後自動重新加入用
+  cursor: null, // 已同步到哪裡（伺服器只補送之後的差異）
+  lastStateAt: 0,
+  waiting: false,
   connected: false,
   httpFallback: false, // 當環境代理擋掉 WebSocket 時自動啟用 HTTP 相容模式
   offset: 0,
@@ -88,16 +95,19 @@ const S = {
   game: null,
   round: null,
   chatLog: [],
+  chatEpoch: '',
   auto: null,
   autoPaused: false,
   replays: [],
 
   // 零延遲本地樂觀繪圖佇列（不受遠端延遲影響！）
-  pendingOps: [], // [{ clientOpId, action }]
+  pendingOps: [], // [{ clientOpId, action, sentAt, via }]，via 是送出時用的 WebSocket（null 代表走 HTTP）
   remoteLiveStroke: null,
   drawing: null, // 正在拖曳中的筆畫或幾何圖形
   activePointerId: null, // 鎖定單指觸控，避免手機手掌／多指誤觸扯斷筆畫
   lastLiveSent: 0,
+  liveSid: '',
+  liveCount: 0, // 目前這一筆已送出幾個點，之後只送新增的
   muted: localStorage.getItem('draw_muted') === '1',
   lastTickSecond: -1,
 
@@ -136,32 +146,54 @@ function sendWs(payload, { silent = false } = {}) {
     return true;
   }
   toast('連線重連中，請稍候再試…', 'warn');
-  trySilentRejoin('');
   return false;
 }
 
-async function sendActionHttp(payload) {
+// HTTP 備援指令依序送出，避免網路抖動時筆畫順序顛倒
+let httpQueue = Promise.resolve();
+function sendActionHttp(payload) {
+  httpQueue = httpQueue.then(() => postAction(payload));
+}
+
+async function postAction(payload) {
   if (!S.token) return;
   try {
+    const t0 = Date.now();
     const res = await fetch('/api/action', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ ...payload, token: S.token }),
+      body: JSON.stringify({ ...payload, token: S.token, cursor: S.cursor }),
+      signal: AbortSignal.timeout(12_000),
     });
     const data = await res.json().catch(() => ({}));
-    if (res.status === 401) {
-      trySilentRejoin('');
-      return;
-    }
+    if (handleAuthFailure(res.status, data)) return;
     if (!res.ok) {
+      if (payload.type === 'draw') {
+        if (res.status < 500) dropPendingOps(payload.actions.map(a => a.clientOpId));
+        if (!canDraw() || res.status >= 500) return; // 本輪剛好結束或稍後會補送，不用打擾畫手
+      }
       toast(data.error || '操作失敗', 'err');
       return;
     }
     if (data.toast?.message) toast(data.toast.message, data.toast.level || '');
-    if (data.state) applyServerState(data.state);
+    if (data.state) applyServerState(data.state, t0);
   } catch {
-    toast('網路連線不穩定，請稍候再試', 'err');
+    // 筆畫會自動補送，不用打擾畫手
+    if (payload.type !== 'draw') toast('網路連線不穩定，請稍候再試', 'err');
   }
+}
+
+// 回傳 true 代表這次失敗與身分有關，已處理
+function handleAuthFailure(status, data) {
+  if (data?.code === 'KICKED') {
+    endSession(data.error);
+    return true;
+  }
+  if (status === 401) {
+    trySilentRejoin('');
+    return true;
+  }
+  return false;
 }
 
 // ===== 零依賴 Web Audio API 輕量遊戲音效 =====
@@ -341,8 +373,49 @@ function applyAction(c, a) {
 }
 
 // ===== 零延遲本地樂觀渲染引擎 =====
+// 同一筆在「本地暫存」與「伺服器已確認」時要用同一個 key，否則每次確認都會被當成不同筆畫而整張重畫
+const opKey = a => a.clientOpId || `s${a.id}`;
+const MAX_SNAPSHOTS = 6;
 let drawnKeys = [];
 let paperKey = '';
+let snapshots = []; // [{ n, canvas }]：畫完前 n 筆時的畫面。復原時從最近的快照接著畫，不必從頭重算油漆桶
+let boardDirty = true; // 畫面上有預覽或 paper 有變，下一格要整張貼上
+let liveDrawn = { sid: '', n: 0 }; // 正在畫的那一筆已經畫到第幾個點，之後只補新增的線段
+
+function takeSnapshot(n) {
+  const canvas = snapshots.length >= MAX_SNAPSHOTS ? snapshots.shift().canvas : document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  canvas.getContext('2d', { willReadFrequently: true }).drawImage(paper, 0, 0);
+  snapshots.push({ n, canvas });
+}
+
+// 讓 paper 的內容等於 done 這串動作；只補畫新增的部分
+function syncPaper(done) {
+  const rk = roundKey();
+  let same = 0;
+  if (rk === paperKey) {
+    while (same < drawnKeys.length && same < done.length && drawnKeys[same] === done[same].key) same++;
+  } else {
+    snapshots = [];
+  }
+  if (rk === paperKey && same === drawnKeys.length && same === done.length) return;
+  if (rk !== paperKey || same < drawnKeys.length) {
+    // 有筆畫被復原或順序改變：退回最近一張仍然有效的快照
+    while (snapshots.length && snapshots.at(-1).n > same) snapshots.pop();
+    const snap = snapshots.at(-1);
+    if (snap) pctx.drawImage(snap.canvas, 0, 0);
+    else clearPaper();
+    same = snap ? snap.n : 0;
+  }
+  for (let i = same; i < done.length; i++) {
+    applyAction(pctx, done[i].action);
+    if (done[i].action.tool === 'fill' || i + 1 - (snapshots.at(-1)?.n || 0) >= 40) takeSnapshot(i + 1);
+  }
+  paperKey = rk;
+  drawnKeys = done.map(x => x.key);
+  boardDirty = true;
+}
 
 function renderBoard() {
   const r = S.round;
@@ -353,9 +426,7 @@ function renderBoard() {
 
   if (r && r.actions) {
     // 1. 伺服器已確認的動作：若是本地畫手自己，完全忽略時間軸延遲，即時完整顯示！
-    const confirmedOpIds = new Set();
     for (const a of r.actions) {
-      if (a.clientOpId) confirmedOpIds.add(a.clientOpId);
       if (!isLocalDrawer) {
         if (a.start > t) break;
         if (a.end > t) {
@@ -364,50 +435,51 @@ function renderBoard() {
         }
       }
       if (a.tool === 'undo') done.pop();
-      else done.push({ key: `s:${a.id}`, action: a });
+      else done.push({ key: opKey(a), action: a });
     }
 
-    // 2. 清除已被伺服器確認的本地樂觀操作，並疊加尚未回傳的本地操作（0ms 零閃爍！）
-    if (isLocalDrawer && S.pendingOps.length) {
-      S.pendingOps = S.pendingOps.filter(op => !confirmedOpIds.has(op.clientOpId));
+    // 2. 疊加尚未被伺服器確認的本地操作（確認後會從 pendingOps 移除，key 不變所以畫面不動）
+    if (isLocalDrawer) {
       for (const op of S.pendingOps) {
         if (op.action.tool === 'undo') done.pop();
-        else done.push({ key: `p:${op.clientOpId}`, action: op.action });
+        else done.push({ key: opKey(op.action), action: op.action });
       }
     }
   }
 
-  const keys = done.map(x => x.key);
-  const rk = roundKey();
-  if (rk !== paperKey || drawnKeys.length > keys.length || drawnKeys.some((k, i) => keys[i] !== k)) {
-    clearPaper();
-    drawnKeys = [];
-    paperKey = rk;
+  syncPaper(done);
+
+  // 正在進行中的那一筆：畫手看自己的，其他人看遠端預覽
+  const live = isLocalDrawer
+    ? (canDraw() ? S.drawing : null)
+    : (!REPLAY_URL && r?.phase === 'drawing' ? S.remoteLiveStroke : null);
+
+  // 自由筆畫只補新增的線段，筆畫再長也不會越畫越慢
+  if (!boardDirty && !partial && live?.points && live.sid && live.sid === liveDrawn.sid) {
+    if (live.points.length > liveDrawn.n) {
+      strokePath(ctx, { ...live, points: live.points.slice(liveDrawn.n - 1) }, 1);
+      liveDrawn.n = live.points.length;
+    }
+    return;
   }
-  for (const item of done.slice(drawnKeys.length)) {
-    applyAction(pctx, item.action);
-  }
-  drawnKeys = keys;
+  if (!boardDirty && !partial && !live && !liveDrawn.sid) return; // 畫面沒有變化
 
   ctx.drawImage(paper, 0, 0);
-
+  liveDrawn = { sid: '', n: 0 };
   if (partial) {
-    if (partial.a.tool === 'pen' || partial.a.tool === 'eraser') {
-      strokePath(ctx, partial.a, partial.p);
-    } else if (SHAPE_TOOLS.has(partial.a.tool)) {
-      drawShape(ctx, partial.a);
-    }
+    if (partial.a.tool === 'pen' || partial.a.tool === 'eraser') strokePath(ctx, partial.a, partial.p);
+    else if (SHAPE_TOOLS.has(partial.a.tool)) drawShape(ctx, partial.a);
   }
-
-  // 觀看他人作畫的即時預覽
-  if (!REPLAY_URL && S.remoteLiveStroke && r?.phase === 'drawing' && !isLocalDrawer) {
-    applyAction(ctx, S.remoteLiveStroke);
+  if (live) {
+    applyAction(ctx, live);
+    if (live.points && live.sid) liveDrawn = { sid: live.sid, n: live.points.length };
   }
-
-  // 本地畫手目前手指／滑鼠正在拖曳中的即時預覽
-  if (canDraw() && S.drawing) {
-    applyAction(ctx, S.drawing);
-  }
+  // 有動畫或圖形預覽時，下一格要先蓋掉重貼
+  boardDirty = Boolean(partial || (live && !liveDrawn.sid));
+}
+// 切回分頁或繪圖環境被系統回收後，強制整張重貼
+for (const [target, type] of [[document, 'visibilitychange'], [window, 'pageshow'], [board, 'contextrestored']]) {
+  target.addEventListener(type, () => { boardDirty = true; });
 }
 
 // ===== 狀態輔助 =====
@@ -452,7 +524,7 @@ function autoLeft(action) {
 
 // ===== UI 渲染 =====
 function wordHtml(r, ph) {
-  if (ph === 'lobby') return '<span class="dim">大廳準備中</span>';
+  if (ph === 'lobby') return `<span class="dim">${S.waiting ? '等待玩家' : '大廳準備中'}</span>`;
   if (ph === 'ready') {
     return `<span class="dim">${!REPLAY_URL && r.drawer === S.you ? '請選擇題目' : '等待開局'}</span>`;
   }
@@ -531,13 +603,9 @@ function updateSpeech(evs, t) {
       mobileLines.push(`<div class="m-bubble" style="--c:${p.color}">${esc(p.name)}：${esc(event.text)}</div>`);
     }
   }
-  const ms = $('#mobile-speech');
-  if (window.innerWidth <= 900 && mobileLines.length) {
-    ms.classList.remove('hidden');
-    ms.innerHTML = mobileLines.slice(-2).join('');
-  } else {
-    ms.classList.add('hidden');
-  }
+  const showMobile = window.innerWidth <= 900 && mobileLines.length > 0;
+  $('#mobile-speech').classList.toggle('hidden', !showMobile);
+  if (showMobile) setEl('#mobile-speech', mobileLines.slice(-2).join(''), true);
 }
 
 function feedHtml(r, e) {
@@ -553,7 +621,7 @@ function feedHtml(r, e) {
     case 'guess': return msg('guess', '', e.text);
     case 'correct': return `<div class="sys ok">${icon('check')} ${esc(p.name)} 猜對了！+${e.points} 分</div>`;
     case 'end': {
-      const reason = { all: '全員猜對', time: '時間到', host: '房主結束' }[e.reason] || '本輪結束';
+      const reason = { all: '全員猜對', time: '時間到', host: '房主結束', drawer: '畫手離開或無法作畫' }[e.reason] || '本輪結束';
       const ans = e.word || r?.word || '';
       return `<div class="sys">${reason} · 答案是 <b>${esc(ans)}</b></div>`;
     }
@@ -599,7 +667,7 @@ function buildLobbyOverlayHtml() {
   if (!st) return '<div class="card"><h2>載入房間中…</h2></div>';
 
   const onlineHumans = S.players.filter(p => p.human && p.connected !== false).length;
-  const externalAgents = S.players.filter(p => p.externalAgent);
+  const externalAgents = S.players.filter(p => p.externalAgent && p.connected !== false);
   const activeBots = S.selectedBots.length + externalAgents.length;
   const totalReady = onlineHumans + activeBots;
 
@@ -704,7 +772,15 @@ function buildLobbyOverlayHtml() {
   </div>`;
 }
 
+function waitingHtml() {
+  const back = S.isHost || S.isAdmin
+    ? '<button type="button" class="btn" data-host="return_lobby">結束比賽回大廳</button>'
+    : '';
+  return `<div class="countdown">人數不足，等待其他玩家加入後自動繼續…</div>${back}`;
+}
+
 function overlayHtml(r, ph, total, delta) {
+  if (ph === 'lobby' && S.waiting) return `<div class="card"><h2>比賽暫停中</h2>${waitingHtml()}</div>`;
   if (ph === 'lobby') return buildLobbyOverlayHtml();
 
   if (ph === 'ready') {
@@ -757,7 +833,9 @@ function overlayHtml(r, ph, total, delta) {
     }
 
     const nextSec = autoLeft('next');
-    const nextHtml = nextSec ? `<div class="countdown"><b>${nextSec}</b>秒後進入下一輪</div>` : '';
+    const nextHtml = S.waiting && !REPLAY_URL
+      ? waitingHtml()
+      : nextSec ? `<div class="countdown"><b>${nextSec}</b>秒後進入下一輪</div>` : '';
     return `<div class="card">
       <div class="sub">本輪答案</div>
       <h1>${esc(r.word)}</h1>
@@ -785,7 +863,7 @@ function effects(evs, t) {
       pop('開始作畫！', 'info');
       playTone([440, 587.33], 0.1, 0.07, 'sine');
     } else if (e.type === 'end') {
-      const txt = { all: '全員猜對！', time: '時間到！', host: '本輪結束' }[e.reason] || '本輪結束';
+      const txt = { all: '全員猜對！', time: '時間到！', host: '本輪結束', drawer: '畫手離開，換下一位' }[e.reason] || '本輪結束';
       pop(txt, 'info');
       playTone([523.25, 392], 0.14, 0.07, 'sine');
     }
@@ -902,7 +980,7 @@ function updateDrawerPanel() {
     ? groups.map(g =>
         `<div class="replay-group-title">${esc(g.theme)} · ${esc(g.id.slice(0, 8))}</div>` +
         g.rounds.map(x => {
-          const dName = S.byId[x.drawer]?.name || x.drawer;
+          const dName = x.drawerName || S.byId[x.drawer]?.name || x.drawer;
           return `<a href="/?replay=${encodeURIComponent(x.url)}" target="_blank">
             <span>第 ${x.no} 輪 · ${esc(dName)} 畫「${esc(x.word)}」</span>${icon('play')}
           </a>`;
@@ -912,7 +990,35 @@ function updateDrawerPanel() {
   setEl('#replay-list', repHtml, true);
 }
 
-let feedSig = '';
+let feedKey = '';
+let feedLast = 0;
+let feedCount = 0;
+// 聊天室只補新增的訊息。以前每則訊息都重建全部 300 則，人一多手機就會卡到畫圖
+function updateFeed(r, evs) {
+  const items = REPLAY_URL ? evs : S.chatLog;
+  const idOf = e => e.logId || e.id || 0;
+  const key = REPLAY_URL ? roundKey() : `${S.game?.id || 'lobby'}|${S.chatEpoch}`;
+  const last = items.length ? idOf(items.at(-1)) : 0;
+  if (key === feedKey && last === feedLast && (items.length > 0) === (feedCount > 0)) return;
+
+  const feedEl = $('#feed');
+  // 智慧自動捲動：只有在原本接近底部時才自動捲到底，避免干擾玩家往上翻閱舊紀錄
+  const nearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 64;
+  const canAppend = key === feedKey && feedCount > 0 && last > feedLast && idOf(items[0]) <= feedLast + 1;
+  if (canAppend) {
+    feedEl.insertAdjacentHTML('beforeend', items.filter(e => idOf(e) > feedLast).map(e => feedHtml(r, e)).join(''));
+    while (feedEl.childElementCount > 300) feedEl.firstElementChild.remove();
+  } else {
+    feedEl.innerHTML = items.length
+      ? items.map(e => feedHtml(r, e)).join('')
+      : '<div class="sys">歡迎來到群組你畫我猜！直接打字即可聊天與猜題</div>';
+  }
+  feedKey = key;
+  feedLast = last;
+  feedCount = items.length;
+  if (nearBottom) feedEl.scrollTop = feedEl.scrollHeight;
+}
+
 function updateUI() {
   const r = S.round;
   const t = r ? now() : Date.now();
@@ -947,7 +1053,7 @@ function updateUI() {
 
   const overlayEl = $('#overlay');
   overlayEl.className = ph === 'drawing' ? '' : `show ${ph}`;
-  if (ph === 'lobby') {
+  if (ph === 'lobby' && !S.waiting) {
     // 重要：清除 #overlay 的 setEl 快取，避免返回大廳再開新局時畫面沒更新
     delete cache['#overlay'];
     if ((S.isHost || S.isAdmin) && (S.providers.gemini || S.providers.openai) && !S.availableModels.gemini && !S.availableModels.openai && !S.loadingModels) {
@@ -963,17 +1069,28 @@ function updateUI() {
       loadingModels: S.loadingModels,
       modelsCount: [S.availableModels.gemini?.models?.length, S.availableModels.openai?.models?.length, S.availableModels.gemini?.error, S.availableModels.openai?.error],
       humans: S.players.filter(p => p.human).map(p => [p.id, p.connected]),
-      agents: S.players.filter(p => p.externalAgent).map(p => p.id),
+      agents: S.players.filter(p => p.externalAgent).map(p => [p.id, p.connected]),
     });
     if (sig !== S.lobbyRenderSig) {
       // 重繪前先記住使用者在下拉選單選好的模型，避免點「加入」後跳回第一個
       const prevGem = overlayEl.querySelector('[data-vendor-select="gemini"]')?.value;
       const prevOai = overlayEl.querySelector('[data-vendor-select="openai"]')?.value;
+      // 有人進出會觸發重繪：保留房主正在輸入的自訂題庫游標與捲動位置
+      const ta = $('#lobby-custom-words');
+      const typing = ta && document.activeElement === ta
+        ? { start: ta.selectionStart, end: ta.selectionEnd, top: ta.scrollTop }
+        : null;
       S.lobbyRenderSig = sig;
       overlayEl.innerHTML = buildLobbyOverlayHtml();
       const gemSel = overlayEl.querySelector('[data-vendor-select="gemini"]');
       const oaiSel = overlayEl.querySelector('[data-vendor-select="openai"]');
       if (gemSel && prevGem && [...gemSel.options].some(o => o.value === prevGem)) gemSel.value = prevGem;
+      const newTa = $('#lobby-custom-words');
+      if (typing && newTa) {
+        newTa.focus({ preventScroll: true });
+        newTa.setSelectionRange(typing.start, typing.end);
+        newTa.scrollTop = typing.top;
+      }
       if (oaiSel && prevOai && [...oaiSel.options].some(o => o.value === prevOai)) oaiSel.value = prevOai;
     }
   } else {
@@ -981,20 +1098,7 @@ function updateUI() {
     setEl('#overlay', overlayHtml(r, ph, total, delta), true);
   }
 
-  const chatItems = REPLAY_URL ? evs : S.chatLog;
-  const lastLogId = chatItems.at(-1)?.logId || chatItems.at(-1)?.id || 0;
-  const fSig = `${REPLAY_URL ? roundKey() : S.game?.id || 'lobby'}|${chatItems.length}|${lastLogId}`;
-  if (fSig !== feedSig) {
-    const feedEl = $('#feed');
-    // 智慧自動捲動：只有在原本接近底部時才自動捲到底，避免干擾玩家往上翻閱舊紀錄
-    const nearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 64;
-    feedSig = fSig;
-    feedEl.innerHTML = chatItems.length
-      ? chatItems.map(e => feedHtml(r, e)).join('')
-      : '<div class="sys">歡迎來到群組你畫我猜！直接打字即可聊天與猜題</div>';
-    if (nearBottom) feedEl.scrollTop = feedEl.scrollHeight;
-  }
-
+  updateFeed(r, evs);
   effects(evs, t);
 
   const drawable = canDraw();
@@ -1008,14 +1112,81 @@ function updateUI() {
 // ===== 本地樂觀送出動作（0ms 即時顯示，絕不閃爍） =====
 function commitLocalAction(action) {
   const clientOpId = nextOpId();
-  const payload = { ...action, clientOpId };
-  S.pendingOps.push({ clientOpId, action: payload });
-  sendWs({ type: 'draw', actions: [payload] });
+  const op = { clientOpId, action: { ...action, clientOpId }, sentAt: 0, via: null };
+  S.pendingOps.push(op);
+  sendDraw([op]);
 }
 
+function sendDraw(ops) {
+  // 還有筆畫走 HTTP 在路上時，後面的也跟著走 HTTP，避免兩條路先後順序顛倒
+  const ws = !httpDrawBusy && S.wsReady && S.ws?.readyState === WebSocket.OPEN ? S.ws : null;
+  for (const op of ops) {
+    op.sentAt = Date.now();
+    op.via = ws;
+  }
+  if (ws) ws.send(JSON.stringify({ type: 'draw', actions: ops.map(op => op.action) }));
+  else sendDrawHttp(ops);
+}
+
+// HTTP 備援時一個請求帶走所有累積的筆畫，不要一筆等一次來回
+let httpDrawOps = [];
+let httpDrawBusy = false;
+function sendDrawHttp(ops) {
+  httpDrawOps.push(...ops);
+  if (httpDrawBusy) return;
+  httpDrawBusy = true;
+  const next = () => {
+    httpQueue = httpQueue.then(async () => {
+      const batch = httpDrawOps.splice(0, 40).filter(op => S.pendingOps.includes(op));
+      if (batch.length && canDraw()) await postAction({ type: 'draw', actions: batch.map(op => op.action) });
+      if (httpDrawOps.length) next();
+      else httpDrawBusy = false;
+    });
+  };
+  next();
+}
+
+// 斷線期間畫的筆畫伺服器可能沒收到：依原順序補送（伺服器會依 clientOpId 去重）。
+// 同一條 WebSocket 還活著就一定會依序送達，只是慢，這時重送反而讓網路更塞。
+function flushPendingOps() {
+  if (!canDraw() || !S.pendingOps.length || httpDrawBusy) return;
+  const t = Date.now();
+  const lost = op => (op.via ? op.via !== S.ws || t - op.sentAt > 20_000 : t - op.sentAt > 4000);
+  if (!lost(S.pendingOps[0])) return;
+  sendDraw(S.pendingOps.slice(0, 40));
+}
+
+function dropPendingOps(ids) {
+  const gone = new Set(ids);
+  S.pendingOps = S.pendingOps.filter(op => !gone.has(op.clientOpId));
+}
+
+// 即時預覽：第一次送完整筆畫，之後只送新增的點（否則一筆越長、重複傳送越多）
+function sendLiveStroke(a) {
+  const nowMs = performance.now();
+  if (nowMs - S.lastLiveSent <= 70) return;
+  S.lastLiveSent = nowMs;
+  if (!S.wsReady) {
+    S.liveSid = '';
+    return;
+  }
+  if (!a.points) {
+    sendWs({ type: 'live_stroke', stroke: { tool: a.tool, color: a.color, size: a.size, from: a.from, to: a.to } });
+    return;
+  }
+  const stroke = S.liveSid === a.sid
+    ? { sid: a.sid, at: S.liveCount, append: a.points.slice(S.liveCount) }
+    : { sid: a.sid, tool: a.tool, color: a.color, size: a.size, points: a.points };
+  if (stroke.append && !stroke.append.length) return;
+  S.liveSid = a.sid;
+  S.liveCount = a.points.length;
+  sendWs({ type: 'live_stroke', stroke });
+}
+
+const MAX_STROKE_POINTS = 1500; // 伺服器單筆上限 2000 點，超長筆畫自動接續成下一筆
+
 // ===== 觸控與滑鼠畫畫（自由畫筆 + Gartic.io 幾何圖形） =====
-function pointerPos(e) {
-  const rect = board.getBoundingClientRect();
+function pointerPos(e, rect = board.getBoundingClientRect()) {
   return [
     Math.min(W, Math.max(0, Math.round(((e.clientX - rect.left) * W) / rect.width))),
     Math.min(H, Math.max(0, Math.round(((e.clientY - rect.top) * H) / rect.height))),
@@ -1073,6 +1244,7 @@ board.addEventListener('pointerdown', e => {
     color: eraser ? '#ffffff' : S.color,
     size: eraser ? Math.min(48, Math.round(S.size * 1.8)) : S.size,
     points: [p],
+    sid: nextOpId(),
     t0: performance.now(),
   };
 });
@@ -1081,28 +1253,42 @@ board.addEventListener('pointermove', e => {
   const a = S.drawing;
   if (!a || (S.activePointerId !== null && e.pointerId !== S.activePointerId)) return;
   e.preventDefault();
-  const p = pointerPos(e);
 
   if (SHAPE_TOOLS.has(a.tool)) {
-    a.to = snapShapePoint(a.tool, a.from, p, e.shiftKey);
-    const nowMs = performance.now();
-    if (nowMs - S.lastLiveSent > 70) {
-      S.lastLiveSent = nowMs;
-      sendWs({ type: 'live_stroke', stroke: { tool: a.tool, color: a.color, size: a.size, from: a.from, to: a.to } });
-    }
+    a.to = snapShapePoint(a.tool, a.from, pointerPos(e), e.shiftKey);
+    sendLiveStroke(a);
     return;
   }
 
-  const last = a.points.at(-1);
-  if (Math.hypot(p[0] - last[0], p[1] - last[1]) >= 2.5) {
+  // 手機忙不過來時瀏覽器會把好幾個觸控點合併成一次事件，要全部取出來，線條才不會變成一段段直線
+  const merged = e.getCoalescedEvents?.() || [];
+  const rect = board.getBoundingClientRect();
+  let added = false;
+  for (const ev of merged.length ? merged : [e]) {
+    const p = pointerPos(ev, rect);
+    const last = a.points.at(-1);
+    if (Math.hypot(p[0] - last[0], p[1] - last[1]) < 2.5) continue;
     a.points.push(p);
-    const nowMs = performance.now();
-    if (nowMs - S.lastLiveSent > 70) {
-      S.lastLiveSent = nowMs;
-      sendWs({ type: 'live_stroke', stroke: { tool: a.tool, color: a.color, size: a.size, points: a.points } });
-    }
+    added = true;
   }
+  if (!added) return;
+  if (a.points.length >= MAX_STROKE_POINTS) {
+    commitStroke(a);
+    S.drawing = { ...a, points: [a.points.at(-1)], sid: nextOpId(), t0: performance.now() };
+    return;
+  }
+  sendLiveStroke(a);
 });
+
+function commitStroke(a) {
+  commitLocalAction({
+    tool: a.tool,
+    color: a.color,
+    size: a.size,
+    points: a.points,
+    duration: Math.round(performance.now() - a.t0),
+  });
+}
 
 function finishStroke(e) {
   const a = S.drawing;
@@ -1130,13 +1316,7 @@ function finishStroke(e) {
     return;
   }
 
-  commitLocalAction({
-    tool: a.tool,
-    color: a.color,
-    size: a.size,
-    points: a.points,
-    duration: Math.round(performance.now() - a.t0),
-  });
+  commitStroke(a);
 }
 board.addEventListener('pointerup', finishStroke);
 board.addEventListener('pointercancel', finishStroke);
@@ -1240,6 +1420,12 @@ $('#overlay').addEventListener('change', e => {
   }
 });
 
+$('#overlay').addEventListener('input', e => {
+  if (e.target.id !== 'lobby-custom-words') return;
+  S.customWordsDraft = e.target.value;
+  localStorage.setItem('draw_custom_words', e.target.value);
+});
+
 // ===== 合併聊天與猜詞表單 =====
 $('#chat-form').addEventListener('submit', e => {
   e.preventDefault();
@@ -1333,13 +1519,24 @@ $('#drawer-panel').addEventListener('click', e => {
   }
   if (e.target.closest('#btn-leave')) {
     if (!confirm('確定要離開房間嗎？')) return;
-    S.intentionalLeave = true;
-    sendWs({ type: 'leave' });
-    localStorage.removeItem('draw_token');
-    sessionStorage.removeItem('draw_token');
-    location.reload();
+    leaveRoom();
   }
 });
+
+async function leaveRoom() {
+  S.intentionalLeave = true;
+  stopHttpFallbackPolling();
+  // 等伺服器確實收到再重新整理，否則其他人會看到你一直掛在名單上
+  await fetch('/api/action', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'leave', token: S.token }),
+    signal: AbortSignal.timeout(3000),
+  }).catch(() => {});
+  forgetToken();
+  sessionStorage.removeItem('draw_passcode');
+  location.reload();
+}
 
 document.body.dataset.mobileTab = 'chat';
 $('#mobile-tabs').addEventListener('click', e => {
@@ -1371,21 +1568,67 @@ addEventListener('keydown', e => {
   }
 });
 
-// ===== WebSocket 連線、背景分頁友善呼吸心跳與無縫重連 =====
-let reconnectTimer = null;
-let heartbeatTimer = null;
-let awaitingPongSince = 0;
-
-function stopHeartbeat() {
-  clearInterval(heartbeatTimer);
-  heartbeatTimer = null;
-  awaitingPongSince = 0;
+// ===== 狀態同步 =====
+// 用來回時間估算伺服器時鐘，倒數才不會因為網路忽快忽慢而跳動
+let clockRtt = Infinity;
+let clockAt = 0;
+function syncClock(serverNow, sentAt) {
+  if (!serverNow) return;
+  const t = Date.now();
+  const rtt = t - sentAt;
+  if (rtt < 0 || (rtt > clockRtt * 1.3 && t - clockAt < 60_000)) return;
+  clockRtt = rtt;
+  clockAt = t;
+  S.offset = serverNow + rtt / 2 - t;
 }
 
-function applyServerState(d) {
+let fullSyncAt = 0;
+function requestFullSync() {
+  // 完整狀態還在路上時，中途收到的差異都接不起來；不要每則都再要一次
+  if (S.cursor === null && Date.now() - fullSyncAt < 5000) return;
+  fullSyncAt = Date.now();
+  S.cursor = null;
+  if (S.wsReady) sendWs({ type: 'sync' });
+  else fetchRoomStateFallback();
+}
+
+function clearLiveStroke() {
+  S.remoteLiveStroke = null;
+}
+
+// sentAt：這份狀態若是 HTTP 回應，帶入送出請求的時間以校正時鐘
+function applyServerState(d, sentAt = 0) {
   if (!d) return;
+  // HTTP 回應可能比較晚到：忽略比目前還舊的狀態
+  if (d.serverNow < S.lastStateAt && S.lastStateAt - d.serverNow < 60_000) return;
+
+  const sameRound = Boolean(d.round && S.round && d.round.uid === S.round.uid);
+  const sameChat = Boolean(S.cursor && d.cursor.epoch === S.cursor.epoch);
+  const haveActions = sameRound ? S.round.actions.length : 0;
+  const haveChat = sameChat ? (S.chatLog.at(-1)?.logId || 0) : 0;
+  // 差異接不起來（中間漏了一段）就要求完整狀態
+  if ((d.round && d.actionsFrom > haveActions) || (d.chatFrom > 0 && !sameChat)) {
+    requestFullSync();
+    return;
+  }
+
+  S.lastStateAt = d.serverNow;
+  if (sentAt) syncClock(d.serverNow, sentAt);
+  else if (!clockAt) S.offset = d.serverNow - Date.now();
+
+  if (d.round) {
+    const incoming = d.round.actions;
+    d.round.actions = d.actionsFrom > 0
+      ? S.round.actions.concat(incoming.filter(a => a.id > haveActions))
+      : incoming.length >= haveActions ? incoming : S.round.actions;
+  }
+  S.chatLog = d.chatFrom > 0
+    ? S.chatLog.concat(d.chatLog.filter(e => e.logId > haveChat)).slice(-300)
+    : d.chatLog;
+  S.cursor = d.cursor;
+  S.chatEpoch = d.cursor.epoch;
+
   const oldRk = S.lastRoundKey;
-  S.offset = (d.serverNow || Date.now()) - Date.now();
   S.you = d.you;
   S.isHost = d.isHost;
   S.isAdmin = Boolean(d.isAdmin);
@@ -1394,18 +1637,20 @@ function applyServerState(d) {
   S.config = d.config || S.config;
   S.settings = d.settings || S.settings;
   S.providers = d.providers || { gemini: false, openai: false };
-  S.personas = d.personas || {};
   S.selectedBots = d.selectedBots || [];
-  S.themes = d.themes || [];
+  if (d.themes) {
+    S.themes = d.themes;
+    S.personas = d.personas || {};
+    S.replays = d.replays || [];
+  }
   S.players = d.players || [];
   S.byId = Object.fromEntries(S.players.map(p => [p.id, p]));
   S.game = d.game;
   S.round = d.round;
-  S.chatLog = d.chatLog || [];
-  S.remoteLiveStroke = d.liveStroke || null;
+  if (d.liveStroke !== undefined) S.remoteLiveStroke = d.liveStroke;
   S.auto = d.auto;
   S.autoPaused = d.autoPaused;
-  S.replays = d.replays || [];
+  S.waiting = Boolean(d.waitingForPlayers);
 
   const newRk = roundKey();
   if (newRk !== oldRk || S.round?.phase !== 'drawing') {
@@ -1415,190 +1660,230 @@ function applyServerState(d) {
   if (newRk !== oldRk) {
     S.lastRoundKey = newRk;
     S.pendingOps = [];
-    S.remoteLiveStroke = null;
+    if (d.liveStroke === undefined) clearLiveStroke();
   } else if (S.round?.actions?.length && S.pendingOps.length) {
-    // HTTP 備援輪詢更新 state 時，同步清除伺服器已確認的本地樂觀筆畫，避免重複重疊繪製
-    const confirmedOpIds = new Set(S.round.actions.map(a => a.clientOpId).filter(Boolean));
-    if (confirmedOpIds.size) {
-      S.pendingOps = S.pendingOps.filter(op => !confirmedOpIds.has(op.clientOpId));
-    }
+    dropPendingOps(S.round.actions.map(a => a.clientOpId).filter(Boolean));
   }
-  updateUI();
+  flushPendingOps();
+  if (!S.drawing) updateUI(); // 手指正在畫時不搶著重繪介面，交給下面的定時更新
 }
 
-let httpPollTimer = null;
-function startHttpFallbackPolling() {
-  if (httpPollTimer || REPLAY_URL) return;
-  S.httpFallback = true;
+function applyActions(msg) {
+  if (!S.round || msg.round !== S.round.uid) return; // 狀態封包稍後會帶來完整內容
+  const have = S.round.actions.length;
+  if (msg.actions[0].id > have + 1) {
+    requestFullSync();
+    return;
+  }
+  S.round.actions.push(...msg.actions.filter(a => a.id > have));
+  if (S.cursor) S.cursor.actions = S.round.actions.length;
+  if (S.pendingOps.length) dropPendingOps(msg.actions.map(a => a.clientOpId).filter(Boolean));
+  clearLiveStroke();
+}
+
+function applyLiveStroke(msg) {
+  if (!msg.patch) {
+    S.remoteLiveStroke = msg.stroke;
+    return;
+  }
+  const cur = S.remoteLiveStroke;
+  if (cur?.points && cur.sid === msg.patch.sid && cur.points.length === msg.patch.at) {
+    cur.points.push(...msg.patch.append);
+  }
+}
+
+// ===== 連線狀態提示 =====
+let lostSince = 0;
+function markOnline() {
+  if (lostSince) toast('已重新連線', 'ok');
+  lostSince = 0;
   S.connected = true;
+}
+function markOffline() {
+  if (S.connected) toast('連線中斷，正在自動重新連線…', 'warn');
+  lostSince ||= Date.now();
+  S.connected = false;
+}
+
+function forgetToken() {
+  localStorage.removeItem('draw_token');
+  sessionStorage.removeItem('draw_token');
+  S.token = '';
+}
+function saveToken(token) {
+  S.token = token;
+  localStorage.setItem('draw_token', token);
+  sessionStorage.setItem('draw_token', token);
+}
+
+// 被踢出或已離開：停止所有連線並回到加入畫面
+function endSession(message) {
+  dropWs();
+  clearTimeout(reconnectTimer);
+  stopHttpFallbackPolling();
+  S.connected = false;
+  lostSince = 0;
+  forgetToken();
+  showJoinModal(message || '');
+}
+
+// ===== HTTP 備援（WebSocket 被代理擋掉或正在重連時使用） =====
+let httpPollTimer = null;
+let httpInFlight = false;
+let httpFails = 0;
+function startHttpFallbackPolling() {
+  if (httpPollTimer || REPLAY_URL || !S.token) return;
+  S.httpFallback = true;
+  httpFails = 0;
   fetchRoomStateFallback();
   httpPollTimer = setInterval(() => {
     if (!S.token || document.visibilityState === 'hidden') return;
-    if (S.ws && S.ws.readyState === WebSocket.OPEN && S.wsReady) {
-      stopHttpFallbackPolling();
-      return;
-    }
     fetchRoomStateFallback();
-  }, 600);
+  }, 800);
 }
 function stopHttpFallbackPolling() {
-  if (httpPollTimer) {
-    clearInterval(httpPollTimer);
-    httpPollTimer = null;
-  }
+  clearInterval(httpPollTimer);
+  httpPollTimer = null;
   S.httpFallback = false;
 }
 
 async function fetchRoomStateFallback() {
-  if (!S.token) return;
+  // 上一次還沒回來就不再疊加請求，否則網路慢時會越塞越慢
+  if (!S.token || httpInFlight) return;
+  httpInFlight = true;
   try {
-    const res = await fetch(`/api/room-state?token=${encodeURIComponent(S.token)}`);
-    if (res.status === 401) {
+    const t0 = Date.now();
+    const q = new URLSearchParams({ token: S.token });
+    if (S.cursor) q.set('cursor', JSON.stringify(S.cursor));
+    const res = await fetch(`/api/room-state?${q}`, { signal: AbortSignal.timeout(12_000) });
+    const data = await res.json().catch(() => null);
+    if (handleAuthFailure(res.status, data)) {
       stopHttpFallbackPolling();
-      trySilentRejoin('');
       return;
     }
-    if (res.ok) {
-      S.connected = true;
-      applyServerState(await res.json());
-    }
-  } catch { /* ignore */ }
+    if (!res.ok || !data) throw new Error('bad response');
+    httpFails = 0;
+    markOnline();
+    applyServerState(data, t0);
+  } catch {
+    if (++httpFails >= 3 && !S.wsReady) markOffline();
+  } finally {
+    httpInFlight = false;
+  }
+}
+
+// ===== WebSocket 連線、心跳與自動重連 =====
+const RETRY_DELAYS = [500, 1000, 2000, 4000, 8000];
+let reconnectTimer = null;
+let retryCount = 0;
+let lastRx = 0;
+
+function sendPing() {
+  if (S.ws?.readyState === WebSocket.OPEN) S.ws.send(JSON.stringify({ type: 'ping', t: Date.now() }));
+}
+
+setInterval(() => {
+  if (!S.wsReady) return;
+  // 背景分頁交給瀏覽器底層回覆伺服器的 WS ping，不在這裡判斷逾時
+  if (document.visibilityState === 'hidden') {
+    lastRx = Date.now();
+    return;
+  }
+  if (Date.now() - lastRx > 25_000) {
+    lostWs();
+    return;
+  }
+  sendPing();
+  flushPendingOps();
+}, 8_000);
+
+// 丟棄目前連線。網路已斷時瀏覽器的 close 事件可能晚幾十秒才來，所以不等它
+function dropWs() {
+  const ws = S.ws;
+  S.ws = null;
+  S.wsReady = false;
+  if (ws && ws.readyState <= WebSocket.OPEN) {
+    try { ws.close(1000, 'Drop'); } catch { /* ignore */ }
+  }
+}
+
+function lostWs() {
+  dropWs();
+  if (!S.token || S.intentionalLeave) return;
+  startHttpFallbackPolling();
+  clearTimeout(reconnectTimer);
+  const delay = RETRY_DELAYS[Math.min(retryCount++, RETRY_DELAYS.length - 1)];
+  reconnectTimer = setTimeout(connectWs, delay + Math.random() * 400); // 加一點隨機，避免全房同時重連
 }
 
 function connectWs() {
   if (!S.token || S.intentionalLeave) return;
-  if (S.ws && (S.ws.readyState === WebSocket.OPEN || S.ws.readyState === WebSocket.CONNECTING)) {
-    try { S.ws.close(1000, 'Reconnect'); } catch { /* ignore */ }
-  }
+  clearTimeout(reconnectTimer);
+  dropWs();
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  // 先不帶 query 或帶 query 皆可；連線成功後立刻送 { type: 'auth', token } 確保就算代理吃掉 query 也能認證成功！
-  const ws = new WebSocket(`${proto}//${location.host}/ws?token=${encodeURIComponent(S.token)}`);
+  const ws = new WebSocket(`${proto}//${location.host}/ws`);
   S.ws = ws;
-  S.wsReady = false;
 
-  // 若 2 秒內 WS 無法完成認證收到 state，主動切斷假連線並無縫啟用 HTTP 相容備援（手機／嚴格代理照樣 100% 可玩）
-  const fallbackTimer = setTimeout(() => {
-    if (S.ws === ws && !S.wsReady) {
-      startHttpFallbackPolling();
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-        try { ws.close(4000, 'WS auth timeout'); } catch { /* ignore */ }
-      }
-    }
-  }, 2000);
+  // 3 秒還沒接通就先用 HTTP 備援頂著，但不切斷正在建立的連線；真的 15 秒都沒動靜才重來
+  const softTimer = setTimeout(() => { if (S.ws === ws) startHttpFallbackPolling(); }, 3_000);
+  const hardTimer = setTimeout(() => { if (S.ws === ws && !S.wsReady) lostWs(); }, 15_000);
+  const clearTimers = () => {
+    clearTimeout(softTimer);
+    clearTimeout(hardTimer);
+  };
 
   ws.addEventListener('open', () => {
     if (S.ws !== ws) return;
-    awaitingPongSince = 0;
-    clearTimeout(reconnectTimer);
-    stopHeartbeat();
-    // 連線後立刻送帶內認證與同步，相容任何會剝除 query string 的代理
-    ws.send(JSON.stringify({ type: 'auth', token: S.token }));
-
-    // 僅在前台分頁時送應用層 ping；切到背景時交由瀏覽器底層自動回覆伺服器原生 WS ping，絕不誤殺連線！
-    heartbeatTimer = setInterval(() => {
-      if (S.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-      if (document.visibilityState === 'hidden') {
-        awaitingPongSince = 0;
-        return;
-      }
-      if (awaitingPongSince && Date.now() - awaitingPongSince > 12_000) {
-        awaitingPongSince = 0;
-        try { ws.close(4000, 'Heartbeat timeout'); } catch { /* ignore */ }
-        return;
-      }
-      if (!awaitingPongSince) awaitingPongSince = Date.now();
-      if (S.wsReady) ws.send(JSON.stringify({ type: 'ping' }));
-    }, 8_000);
+    ws.send(JSON.stringify({ type: 'auth', v: 2, token: S.token, tab: TAB_ID, cursor: S.cursor }));
+    sendPing();
   });
 
   ws.addEventListener('message', ev => {
     if (S.ws !== ws) return;
-    awaitingPongSince = 0;
+    lastRx = Date.now();
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
 
-    if (msg.type === 'pong') {
-      S.wsReady = true;
-      S.connected = true;
-      if (msg.serverNow) S.offset = msg.serverNow - Date.now();
-      return;
-    }
-
-    if (msg.type === 'state') {
-      S.wsReady = true;
-      S.connected = true;
-      clearTimeout(fallbackTimer);
-      stopHttpFallbackPolling();
-      applyServerState(msg.data);
-    } else if (msg.type === 'actions') {
-      if (S.round && Array.isArray(msg.actions)) {
-        const existingIds = new Set(S.round.actions.map(a => a.id));
-        const confirmedOpIds = new Set();
-        for (const a of msg.actions) {
-          if (a.clientOpId) confirmedOpIds.add(a.clientOpId);
-          if (!existingIds.has(a.id)) S.round.actions.push(a);
+    switch (msg.type) {
+      case 'pong':
+        syncClock(msg.serverNow, msg.t);
+        break;
+      case 'state':
+        clearTimers();
+        S.wsReady = true;
+        retryCount = 0;
+        markOnline();
+        stopHttpFallbackPolling();
+        applyServerState(msg.data);
+        break;
+      case 'actions':
+        applyActions(msg);
+        break;
+      case 'live_stroke':
+        applyLiveStroke(msg);
+        break;
+      case 'draw_rejected':
+        dropPendingOps(msg.ids);
+        break;
+      case 'toast':
+        toast(msg.message, msg.level || '');
+        break;
+      case 'error':
+        clearTimers();
+        if (msg.code === 'UNAUTHORIZED') {
+          // 憑證過期（例如主機重啟或離線太久）：嘗試無縫重新加入，失敗才跳回加入視窗
+          dropWs();
+          trySilentRejoin('');
+        } else {
+          endSession(msg.message);
         }
-        if (confirmedOpIds.size && S.pendingOps.length) {
-          S.pendingOps = S.pendingOps.filter(op => !confirmedOpIds.has(op.clientOpId));
-        }
-        S.remoteLiveStroke = null;
-      }
-    } else if (msg.type === 'live_stroke') {
-      S.remoteLiveStroke = msg.stroke;
-    } else if (msg.type === 'toast') {
-      toast(msg.message, msg.level || '');
-    } else if (msg.type === 'error' && msg.code === 'KICKED') {
-      localStorage.removeItem('draw_token');
-      sessionStorage.removeItem('draw_token');
-      S.token = '';
-      stopHeartbeat();
-      showJoinModal(msg.message || '');
-    } else if (msg.type === 'error' && msg.code === 'UNAUTHORIZED') {
-      // 憑證過期（例如主機重啟或離線太久）：嘗試無縫重連，失敗才跳回加入視窗
-      localStorage.removeItem('draw_token');
-      sessionStorage.removeItem('draw_token');
-      S.token = '';
-      stopHeartbeat();
-      trySilentRejoin(msg.message || '');
-    } else if (msg.type === 'error' && msg.code === 'REPLACED') {
-      stopHeartbeat();
-      toast(msg.message || '此帳號已在其他分頁連線', 'err');
+        break;
     }
   });
 
-  ws.addEventListener('close', ev => {
-    // 重要：若這已經是過期的舊連線（已被新連線取代），絕不可影響新連線的狀態與心跳！
-    if (S.ws !== ws) return;
-    S.wsReady = false;
-    clearTimeout(fallbackTimer);
-    stopHeartbeat();
-    if (ev.code === 4001) {
-      S.connected = false;
-      stopHttpFallbackPolling();
-      localStorage.removeItem('draw_token');
-      sessionStorage.removeItem('draw_token');
-      S.token = '';
-      trySilentRejoin('');
-      return;
-    }
-    if (ev.code === 4002) {
-      S.connected = false;
-      stopHttpFallbackPolling();
-      localStorage.removeItem('draw_token');
-      sessionStorage.removeItem('draw_token');
-      S.token = '';
-      showJoinModal('你已被管理員移出房間');
-      return;
-    }
-    if (S.intentionalLeave || ev.code === 4003) {
-      S.connected = false;
-      stopHttpFallbackPolling();
-      return;
-    }
-    // 無論任何原因斷線（包含反向代理回傳 1000/1001 關閉 WS）：立即啟用 HTTP 備援不中斷操作，背景每 8 秒嘗試切回 WS
-    startHttpFallbackPolling();
-    clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connectWs, 8000);
+  ws.addEventListener('close', () => {
+    clearTimers();
+    if (S.ws === ws) lostWs(); // 已被新連線取代的舊連線不處理
   });
 }
 
@@ -1606,49 +1891,63 @@ let silentRejoinInFlight = false;
 async function trySilentRejoin(fallbackErr = '') {
   if (silentRejoinInFlight) return;
   const savedName = (localStorage.getItem('draw_name') || '').trim();
-  if (!savedName) return showJoinModal(fallbackErr);
+  if (!savedName) return endSession(fallbackErr);
   silentRejoinInFlight = true;
   try {
     const res = await fetch('/api/join', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ name: savedName, color: selectedColor, clientId: CLIENT_ID }),
+      body: JSON.stringify({ name: savedName, color: selectedColor, clientId: CLIENT_ID, passcode: S.passcode }),
+      signal: AbortSignal.timeout(12_000),
     });
-    if (!res.ok) return showJoinModal(fallbackErr);
-    const data = await res.json();
-    S.token = data.token;
-    S.connected = true;
-    localStorage.setItem('draw_token', data.token);
-    sessionStorage.setItem('draw_token', data.token);
-    if (data.state) applyServerState(data.state);
-    connectWs();
+    const data = await res.json().catch(() => ({}));
+    if (res.status >= 500) throw new Error('server');
+    if (!res.ok) return endSession(fallbackErr || data.error);
+    enterRoom(data);
   } catch {
-    showJoinModal(fallbackErr);
+    // 伺服器暫時連不上（例如正在重啟）：保留身分稍後再試，不要把人踢回加入畫面
+    markOffline();
+    setTimeout(() => trySilentRejoin(fallbackErr), 3000);
   } finally {
     silentRejoinInFlight = false;
   }
 }
 
-// 切回分頁時立即檢查連線：活著就送一次 ping 同步，斷了就立刻無縫重連（不會多生分身）
-document.addEventListener('visibilitychange', () => {
-  if (REPLAY_URL || document.visibilityState !== 'visible') return;
-  if (!S.token || S.intentionalLeave) return;
-  if (S.ws && S.ws.readyState === WebSocket.OPEN && S.wsReady) {
-    awaitingPongSince = Date.now();
-    S.ws.send(JSON.stringify({ type: 'ping' }));
-  } else {
-    fetchRoomStateFallback();
-    if (!S.ws || S.ws.readyState === WebSocket.CLOSED) connectWs();
-  }
-});
+function enterRoom(data) {
+  saveToken(data.token);
+  $('#join-modal').classList.add('hidden');
+  // 換了伺服器或重新加入：舊的同步進度全部作廢
+  S.cursor = null;
+  S.lastStateAt = 0;
+  clockAt = 0;
+  clockRtt = Infinity;
+  markOnline();
+  applyServerState(data.state);
+  retryCount = 0;
+  connectWs();
+}
 
-// 僅在真的重新整理／關閉分頁時才關閉 WebSocket（不綁 pagehide，避免手機切分頁／切 App 誤斷）
-window.addEventListener('beforeunload', () => {
-  S.intentionalLeave = true;
-  if (S.ws && S.ws.readyState === WebSocket.OPEN) {
-    try { S.ws.close(1001, 'Page unload'); } catch { /* ignore */ }
+// 切回分頁或網路恢復時立即檢查連線，不等下一次心跳
+function checkConnectionNow() {
+  if (REPLAY_URL || !S.token || S.intentionalLeave) return;
+  if (S.wsReady && S.ws?.readyState === WebSocket.OPEN) {
+    const ws = S.ws;
+    const probeAt = Date.now();
+    sendPing();
+    setTimeout(() => {
+      if (S.ws === ws && lastRx < probeAt && document.visibilityState === 'visible') lostWs();
+    }, 6_000);
+  } else if (!S.ws || S.ws.readyState !== WebSocket.CONNECTING) {
+    retryCount = 0;
+    fetchRoomStateFallback();
+    connectWs();
   }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') checkConnectionNow();
 });
+window.addEventListener('online', checkConnectionNow);
+window.addEventListener('pageshow', e => { if (e.persisted) checkConnectionNow(); });
 
 // ===== 加入房間彈窗 =====
 let selectedColor = localStorage.getItem('draw_color') || AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
@@ -1697,15 +1996,11 @@ $('#join-form').addEventListener('submit', async e => {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || '加入失敗');
 
-    S.token = data.token;
-    S.connected = true;
-    localStorage.setItem('draw_token', data.token);
-    sessionStorage.setItem('draw_token', data.token);
     localStorage.setItem('draw_name', name);
     localStorage.setItem('draw_color', selectedColor);
-    $('#join-modal').classList.add('hidden');
-    if (data.state) applyServerState(data.state);
-    connectWs();
+    S.passcode = passcode;
+    sessionStorage.setItem('draw_passcode', passcode);
+    enterRoom(data);
   } catch (err) {
     errEl.textContent = err.message;
     errEl.classList.remove('hidden');
@@ -1716,12 +2011,23 @@ $('#join-form').addEventListener('submit', async e => {
 
 // ===== 啟動：直播模式 vs 回放模式 =====
 async function initLive() {
-  const boot = await fetch('/api/bootstrap').then(r => r.json());
+  let boot = null;
+  while (!boot) {
+    try {
+      const res = await fetch('/api/bootstrap', { signal: AbortSignal.timeout(12_000) });
+      if (!res.ok) throw new Error('bootstrap');
+      boot = await res.json();
+    } catch {
+      toast('暫時連不上伺服器，3 秒後重試…', 'warn');
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  }
   if (boot.passcodeRequired) {
     $('#passcode-field').classList.remove('hidden');
   }
 
   if (S.token) {
+    // 已加入過：帶舊 token 接回原座位；主機重啟過則會換發新 token
     const res = await fetch('/api/join', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -1730,24 +2036,18 @@ async function initLive() {
         clientId: CLIENT_ID,
         name: localStorage.getItem('draw_name') || '',
         color: selectedColor,
+        passcode: S.passcode,
       }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      // 關鍵修正：若主機重啟後換發了新 token，必須寫回 S.token 與 localStorage 再連 WS！
-      if (data?.token) {
-        S.token = data.token;
-        S.connected = true;
-        localStorage.setItem('draw_token', data.token);
-        sessionStorage.setItem('draw_token', data.token);
-      }
-      if (data?.state) applyServerState(data.state);
-      connectWs();
+    }).catch(() => null);
+    if (!res || res.status >= 500) {
+      trySilentRejoin('');
       return;
     }
-    localStorage.removeItem('draw_token');
-    sessionStorage.removeItem('draw_token');
-    S.token = '';
+    if (res.ok) {
+      enterRoom(await res.json());
+      return;
+    }
+    forgetToken();
   }
 
   showJoinModal();

@@ -195,7 +195,7 @@ function extractGeminiOutputText(response) {
   return parts.join('');
 }
 
-async function callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, maxTokens = 8192 }) {
+async function callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, maxTokens = 8192, signal }) {
   const ai = getGeminiClient();
   const input = pngBuffer
     ? [
@@ -227,9 +227,15 @@ async function callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, 
     },
   };
 
+  // 回合結束或緊急煞車時要真的中止請求，並限制最長等待時間（與 OpenAI 一致）
+  const options = () => {
+    const timeoutSignal = AbortSignal.timeout(45_000);
+    return { signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal };
+  };
+
   let response;
   try {
-    response = await ai.interactions.create(baseReq);
+    response = await ai.interactions.create(baseReq, options());
   } catch (err) {
     // 若特定模型不支援 thinking_level，自動移除該欄位重試一次
     if (useThinking && /thinking/i.test(String(err?.message || ''))) {
@@ -237,7 +243,7 @@ async function callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, 
         ...baseReq,
         generation_config: { max_output_tokens: Math.max(2048, maxTokens) },
       };
-      response = await ai.interactions.create(retryReq);
+      response = await ai.interactions.create(retryReq, options());
     } else {
       throw err;
     }
@@ -311,7 +317,7 @@ async function callOpenAI({ model, systemPrompt, userPrompt, pngBuffer, maxToken
 
 export async function callBotJson({ provider, model, systemPrompt, userPrompt, pngBuffer, schema, maxTokens, signal }) {
   if (provider === 'gemini') {
-    return callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, maxTokens });
+    return callGemini({ model, systemPrompt, userPrompt, pngBuffer, schema, maxTokens, signal });
   }
   if (provider === 'openai') {
     return callOpenAI({ model, systemPrompt, userPrompt, pngBuffer, maxTokens, signal });

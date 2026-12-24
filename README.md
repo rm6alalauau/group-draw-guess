@@ -86,6 +86,8 @@ location / {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_read_timeout 120s;
 }
 ```
 若使用 Caddy 則更簡單（自動 HTTPS + 自動 WebSocket 代理）：
