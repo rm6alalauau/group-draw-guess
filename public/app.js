@@ -155,8 +155,9 @@ function sendActionHttp(payload) {
   httpQueue = httpQueue.then(() => postAction(payload));
 }
 
-async function postAction(payload) {
-  if (!S.token) return;
+// 回傳伺服器有沒有處理到；quiet 時連不上不跳提示，由呼叫端決定要不要重試
+async function postAction(payload, { quiet = false } = {}) {
+  if (!S.token) return true;
   try {
     const t0 = Date.now();
     const res = await fetch('/api/action', {
@@ -166,21 +167,53 @@ async function postAction(payload) {
       signal: AbortSignal.timeout(12_000),
     });
     const data = await res.json().catch(() => ({}));
-    if (handleAuthFailure(res.status, data)) return;
+    if (handleAuthFailure(res.status, data)) return true;
     if (!res.ok) {
+      if (quiet && (res.status >= 500 || res.status === 429)) return false;
       if (payload.type === 'draw') {
         if (res.status < 500) dropPendingOps(payload.actions.map(a => a.clientOpId));
-        if (!canDraw() || res.status >= 500) return; // 本輪剛好結束或稍後會補送，不用打擾畫手
+        if (!canDraw() || res.status >= 500) return false; // 本輪剛好結束或稍後會補送，不用打擾畫手
       }
       toast(data.error || '操作失敗', 'err');
-      return;
+      return true;
     }
     if (data.toast?.message) toast(data.toast.message, data.toast.level || '');
     if (data.state) applyServerState(data.state, t0);
+    return true;
   } catch {
     // 筆畫會自動補送，不用打擾畫手
-    if (payload.type !== 'draw') toast('網路連線不穩定，請稍候再試', 'err');
+    if (payload.type !== 'draw' && !quiet) toast('網路連線不穩定，請稍候再試', 'err');
+    return false;
   }
+}
+
+// 聊天與猜題：等伺服器回報收到；沒等到就改走 HTTP 補送同一句，伺服器會自動去重
+const chatAcks = new Map(); // cid -> 收到回報時呼叫（retry：打太快，晚點再送）
+async function sendChat(text) {
+  const cid = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  const payload = { type: 'chat', text, cid };
+  const sentAt = Date.now();
+  let done = false;
+  let wake = () => {};
+  chatAcks.set(cid, retry => {
+    if (!retry) done = true;
+    wake();
+  });
+  const wait = ms => new Promise(resolve => { wake = resolve; setTimeout(resolve, ms); });
+  if (S.ws?.readyState === WebSocket.OPEN && S.wsReady) {
+    S.ws.send(JSON.stringify(payload));
+    await wait(4_000);
+    if (!done && S.wsReady && lastRx < sentAt) lostWs(); // 送出後完全沒動靜：連線已經斷了，立刻重連
+  }
+  while (!done && S.token && Date.now() - sentAt < 20_000) {
+    if (await postAction(payload, { quiet: true })) done = true;
+    else await wait(1_500);
+  }
+  chatAcks.delete(cid);
+  if (done || !S.token) return;
+  toast('剛才那句沒送出去，請再試一次', 'err');
+  const input = $('#chat-input');
+  if (!input.value) input.value = text;
 }
 
 // 回傳 true 代表這次失敗與身分有關，已處理
@@ -1461,9 +1494,9 @@ $('#chat-form').addEventListener('submit', e => {
   e.preventDefault();
   const input = $('#chat-input');
   const text = input.value.trim();
-  if (!text || !S.connected) return;
+  if (!text || !S.token) return; // 斷線中也能送，接回來會自動補上
   input.value = '';
-  sendWs({ type: 'chat', text });
+  sendChat(text);
 });
 
 // ===== 抽屜與手機分頁 =====
@@ -1895,6 +1928,9 @@ function connectWs() {
       case 'draw_rejected':
         dropPendingOps(msg.ids);
         break;
+      case 'chat_ack':
+        chatAcks.get(msg.cid)?.(msg.retry);
+        break;
       case 'toast':
         toast(msg.message, msg.level || '');
         break;
@@ -2045,10 +2081,12 @@ async function initLive() {
   while (!boot) {
     try {
       const res = await fetch('/api/bootstrap', { signal: AbortSignal.timeout(12_000) });
-      if (!res.ok) throw new Error('bootstrap');
-      boot = await res.json();
-    } catch {
-      toast('暫時連不上伺服器，3 秒後重試…', 'warn');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || '');
+      boot = data;
+    } catch (e) {
+      const closed = /房間目前沒有開/.test(e.message);
+      toast(closed ? '房間目前沒有開，開房後會自動接上' : '暫時連不上伺服器，3 秒後重試…', 'warn');
       await new Promise(r => setTimeout(r, 3000));
     }
   }

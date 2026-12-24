@@ -778,6 +778,7 @@ export class GameEngine extends EventEmitter {
     }
     this.humans.delete(id);
     this.chatTimes.delete(id);
+    this.emit('human-removed', id);
   }
 
   pruneOfflineHumans(now = Date.now()) {

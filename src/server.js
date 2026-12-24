@@ -547,6 +547,9 @@ engine.on('kicked', ({ targetId }) => {
   closePlayerSockets(targetId, { code: 'KICKED', closeCode: 4002, message: '你已被管理員移出房間' });
 });
 
+const recentChatIds = new Map(); // playerId -> 最近處理過的聊天 cid
+engine.on('human-removed', id => recentChatIds.delete(id));
+
 // 統一指令分派（同時給 WebSocket 與 HTTP /api/action 備援共用）
 function dispatchPlayerCommand(playerId, msg, ws) {
   let toastPayload = null;
@@ -638,7 +641,25 @@ function dispatchPlayerCommand(playerId, msg, ws) {
       engine.updateLiveStroke(playerId, msg.stroke);
       return {};
     case 'chat': {
-      const res = engine.chatOrGuess(playerId, msg.text);
+      // 處理完回報「收到了」；玩家端沒等到就會補送，所以同一句（cid 相同）只處理一次
+      const cid = typeof msg.cid === 'string' ? msg.cid.slice(0, 40) : '';
+      const seen = recentChatIds.get(playerId) || [];
+      const ack = retry => { if (cid && ws) sendWs(ws, { type: 'chat_ack', cid, retry }); };
+      if (cid && seen.includes(cid)) {
+        ack(false);
+        return {};
+      }
+      let res;
+      try {
+        res = engine.chatOrGuess(playerId, msg.text);
+      } catch (err) {
+        const tooFast = err.status === 429;
+        ack(tooFast);
+        if (tooFast && cid && ws) return {}; // 打太快時不丟掉，請網頁晚一點再送同一句
+        throw err;
+      }
+      if (cid) recentChatIds.set(playerId, [...seen.slice(-29), cid]);
+      ack(false);
       if (res?.correct && res.message) {
         replyToast('ok', res.message);
       } else if (res?.close) {
