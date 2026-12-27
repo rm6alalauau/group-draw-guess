@@ -2,7 +2,13 @@
 <html lang="zh-Hant-TW">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f4f1ea">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="你畫我猜">
+  <link rel="manifest" href="/manifest.json">
+  <link rel="apple-touch-icon" href="/icon-180.png">
   <title>你畫我猜 · 群組同樂版</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23E04F33' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'><path d='M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z'/></svg>">
   <link rel="stylesheet" href="/style.css">
@@ -32,6 +38,7 @@
 
       <div id="join-error" class="form-error hidden"></div>
       <button type="submit" id="join-submit" class="btn primary full">進入房間</button>
+      <p id="install-tip" class="muted hidden"></p>
     </form>
   </div>
 
@@ -108,6 +115,7 @@
           <div class="tool-group acts">
             <button type="button" data-act="undo" title="復原上一筆（Ctrl+Z）"><i data-icon="undo"></i></button>
             <button type="button" data-act="clear" title="清空畫布"><i data-icon="trash"></i></button>
+            <button type="button" id="fullscreen-btn" class="hidden" title="全螢幕（避免畫到邊緣時誤觸返回）"><i data-icon="expand"></i></button>
           </div>
         </div>
       </section>

@@ -21,6 +21,7 @@ const ICONS = {
   rect_fill: '<rect x="4" y="5" width="16" height="14" rx="1.5" fill="currentColor"/>',
   circle: '<ellipse cx="12" cy="12" rx="8.5" ry="7.5"/>',
   circle_fill: '<ellipse cx="12" cy="12" rx="8.5" ry="7.5" fill="currentColor"/>',
+  expand: '<path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/>',
   undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/>',
   trash: '<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
@@ -1162,6 +1163,12 @@ function updateUI() {
 
   const drawable = canDraw();
   $('#toolbar').classList.toggle('off', !drawable);
+  // 輪到自己選題或作畫時收起鍵盤，把畫面還給畫板
+  const myTurn = !REPLAY_URL && r?.drawer === S.you && ph !== 'ended' ? `${roundKey()}/${ph}` : '';
+  if (myTurn && myTurn !== S.lastTurnKey && document.body.dataset.kb === 'chat') $('#chat-input').blur();
+  // 全螢幕只在自己作畫時需要；部分 Android 全螢幕時鍵盤會直接蓋住輸入框，所以畫完就退出
+  if (!myTurn && S.lastTurnKey && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  S.lastTurnKey = myTurn;
   board.classList.toggle('drawable', drawable);
 
   updateChatInput();
@@ -1272,8 +1279,15 @@ function snapShapePoint(tool, from, to, shiftKey) {
 }
 
 board.addEventListener('pointerdown', e => {
+  // 鍵盤開著時點畫板＝收起鍵盤。版面會跟著變大，所以這一下不當成下筆
+  if (document.body.dataset.kb) {
+    document.activeElement?.blur();
+    return;
+  }
   if (!canDraw()) return;
   if (e.pointerType === 'mouse' && e.button !== 0) return;
+  // 系統手勢偶爾會吃掉「手指離開」的通知。同類型的新主指標出現代表上一筆早就結束，先收掉，免得之後都畫不出來
+  if (S.drawing && e.isPrimary && e.pointerType === S.activePointerType && e.pointerId !== S.activePointerId) finishStroke();
   // 鎖定單指觸控，避免手機繪圖時第二根手指或掌心誤觸扯斷筆畫
   if (S.drawing && S.activePointerId !== null && e.pointerId !== S.activePointerId) return;
   e.preventDefault();
@@ -1283,6 +1297,7 @@ board.addEventListener('pointerdown', e => {
     return;
   }
   S.activePointerId = e.pointerId;
+  S.activePointerType = e.pointerType;
   try { board.setPointerCapture(e.pointerId); } catch { /* ignore */ }
 
   if (SHAPE_TOOLS.has(S.tool)) {
@@ -1379,6 +1394,121 @@ function finishStroke(e) {
 }
 board.addEventListener('pointerup', finishStroke);
 board.addEventListener('pointercancel', finishStroke);
+board.addEventListener('lostpointercapture', finishStroke);
+board.addEventListener('contextmenu', e => { if (canDraw()) e.preventDefault(); });
+
+// ===== 手機作畫防誤觸 =====
+// 光靠 CSS 擋不住：iPhone 的長按選字、放大鏡、左右滑返回，都要在手指碰到的當下取消才有用。
+// 輪到自己畫時，畫板和周圍空白處一律取消；按鈕、輸入框與可捲動的清單照常
+const TOUCH_KEEP = 'button, input, select, textarea, label, a, #feed, #players, #overlay.show';
+$('#app').addEventListener('touchstart', e => {
+  if (!canDraw() || !e.cancelable) return;
+  // 畫到一半手掌碰到工具列：不要變成按下「清空」
+  const palm = S.drawing && e.touches.length > 1;
+  if (palm || !e.target.closest(TOUCH_KEEP)) e.preventDefault();
+}, { passive: false });
+board.addEventListener('touchmove', e => { if (canDraw() && e.cancelable) e.preventDefault(); }, { passive: false });
+
+// 返回手勢防呆：先墊一筆瀏覽紀錄，誤觸返回時只會退掉這一筆，人還留在遊戲裡
+const isTouch = matchMedia('(pointer: coarse)').matches;
+let backArmed = Boolean(history.state?.stay);
+let backWarnedAt = 0;
+function armBackGuard() {
+  if (backArmed || REPLAY_URL || !isTouch || !S.token || S.intentionalLeave) return;
+  if (Date.now() - backWarnedAt < 3000) return; // 剛提醒過，讓真的想離開的人走得掉
+  backArmed = true;
+  history.pushState({ stay: true }, '');
+}
+addEventListener('popstate', () => {
+  if (!backArmed) return;
+  backArmed = false;
+  if (!S.token || S.intentionalLeave) {
+    history.back();
+    return;
+  }
+  if (!$('#drawer-panel').classList.contains('hidden')) {
+    setDrawerOpen(false);
+    armBackGuard();
+    return;
+  }
+  if (canDraw()) {
+    armBackGuard();
+    toast('已擋下返回，可以繼續畫');
+    return;
+  }
+  backWarnedAt = Date.now();
+  toast('再返回一次就會離開遊戲', 'warn');
+  setTimeout(armBackGuard, 3100);
+});
+// 瀏覽器只認「使用者點過畫面之後」墊的紀錄，所以跟著點擊補
+addEventListener('click', armBackGuard, true);
+
+// 全螢幕：Android 進全螢幕後系統會停用邊緣返回手勢。iPhone 的網頁不支援，改用「加入主畫面」
+const canFullscreen = isTouch && Boolean(document.fullscreenEnabled);
+$('#fullscreen-btn').classList.toggle('hidden', !canFullscreen);
+function enterFullscreen() {
+  document.documentElement.requestFullscreen?.({ navigationUI: 'hide' }).catch(() => {});
+}
+$('#fullscreen-btn').addEventListener('click', () => {
+  const on = !document.fullscreenElement;
+  localStorage.setItem('draw_fullscreen', on ? '1' : '0');
+  if (on) enterFullscreen();
+  else document.exitFullscreen().catch(() => {});
+});
+document.addEventListener('fullscreenchange', () => $('#fullscreen-btn').classList.toggle('on', Boolean(document.fullscreenElement)));
+
+// ===== 手機鍵盤：跳出時把介面縮進剩下的空間，打字時也看得到畫板 =====
+const vv = window.visualViewport;
+const fullHeights = new Map(); // 螢幕寬度 → 沒有鍵盤時的高度（直拿、橫拿分開記；取最大值，鍵盤收到一半時才不會記錯）
+let kbCheckTimer = null;
+function kbField() {
+  const el = document.activeElement;
+  if (el === $('#chat-input')) return 'chat';
+  return el?.matches?.('#overlay textarea, #overlay input:not([type="checkbox"]):not([type="radio"]):not([type="range"])') ? 'form' : '';
+}
+function fitKeyboard() {
+  if (!vv || !isTouch) return;
+  const field = kbField();
+  const width = Math.round(vv.width * vv.scale);
+  if (!field && !document.fullscreenElement) fullHeights.set(width, Math.max(innerHeight, vv.height, fullHeights.get(width) || 0));
+  const full = fullHeights.get(width) || innerHeight;
+  // 差不到 120px 的是網址列伸縮；放大畫面時高度也會變小，不能當成鍵盤
+  const open = field && vv.scale < 1.05 && full - vv.height > 120;
+  const body = document.body;
+  if (!open) {
+    if (body.dataset.kb) {
+      delete body.dataset.kb;
+      scrollTo(0, 0);
+    }
+    return;
+  }
+  if (scrollY) scrollTo(0, 0); // iPhone 會自己把頁面往上推，先推回來再貼齊看得到的範圍
+  body.style.setProperty('--kb-h', `${Math.round(vv.height)}px`);
+  body.style.setProperty('--kb-top', `${Math.round(vv.offsetTop)}px`);
+  if (body.dataset.kb !== field) {
+    body.dataset.kb = field;
+    if (field === 'form') document.activeElement.scrollIntoView({ block: 'center' });
+  }
+}
+vv?.addEventListener('resize', fitKeyboard);
+vv?.addEventListener('scroll', fitKeyboard);
+document.addEventListener('focusin', () => {
+  fitKeyboard();
+  // 全螢幕時有些手機不會通知網頁鍵盤的高度，輸入框會被蓋住：等一下還量不到就退出全螢幕
+  if (isTouch && document.fullscreenElement && kbField()) {
+    setTimeout(() => {
+      if (kbField() && !document.body.dataset.kb && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    }, 900);
+  }
+});
+document.addEventListener('focusout', () => {
+  // 大廳重繪會讓焦點短暫離開又回來，稍等一下再判斷
+  clearTimeout(kbCheckTimer);
+  kbCheckTimer = setTimeout(fitKeyboard, 60);
+});
+fitKeyboard();
+// 按「送出」不要讓輸入框失去焦點，否則鍵盤會收起來，連續猜題時畫面一直跳
+$('#input-row button').addEventListener('mousedown', e => e.preventDefault());
 
 // 工具列初始化
 $('#palette').innerHTML = PALETTE_COLORS.map(c => `<button type="button" data-color="${c}" style="background:${c}" title="${c}"></button>`).join('');
@@ -1416,6 +1546,8 @@ $('#overlay').addEventListener('click', e => {
   const wordBtn = e.target.closest('[data-word]');
   if (wordBtn) {
     sendWs({ type: 'choose_word', word: wordBtn.dataset.word });
+    // 上次開過全螢幕的人，之後輪到自己畫就自動進入（瀏覽器規定要由點擊觸發）
+    if (canFullscreen && !document.fullscreenElement && localStorage.getItem('draw_fullscreen') === '1') enterFullscreen();
     return;
   }
   const startBtn = e.target.closest('#btn-start-match');
@@ -2042,6 +2174,11 @@ function showJoinModal(errMsg = '') {
     errEl.classList.add('hidden');
   }
   $('#join-modal').classList.remove('hidden');
+  // iPhone 加入主畫面後沒有網址列，也不會從通訊軟體的內建瀏覽器滑出去
+  if (/iPhone|iPod/.test(navigator.userAgent) && !navigator.standalone) {
+    $('#install-tip').textContent = '小提醒：用 Safari 的「分享 → 加入主畫面」開啟，畫面更大，也比較不會誤觸返回。';
+    $('#install-tip').classList.remove('hidden');
+  }
   setTimeout(() => $('#join-name').focus(), 50);
 }
 
