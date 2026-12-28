@@ -4,6 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { CANVAS_W, CANVAS_H } from './canvas-render.js';
+import { WordPool } from './word-pool.js';
 
 const DRAW_SPEED = 400; // AI 畫筆與橡皮擦：每秒畫布像素數
 const GUESSER_POINTS = [5, 4, 3, 2, 1];
@@ -12,6 +13,13 @@ const HOST_GRACE_MS = 10_000; // 房主短暫斷線時先保留身分，避免�
 const DRAWER_AWAY_MS = 15_000; // 畫手離線超過這個時間就結束本輪，不讓全場乾等
 const SEAT_TAKEOVER_MS = 10_000; // 離線超過這個時間，同名者才能接手座位
 const MIX_THEME_ID = 'mix'; // 把所有題庫合在一起的虛擬主題
+const MEME_THEME_ID = 'memes'; // 玩家投稿的梗併進這個題庫
+const MAX_REROLLS = 2; // 三題都沒聽過時，每輪最多換幾次
+const SUBMITTED_WEIGHT = 4; // 大家投稿的梗比內建的更可能有共鳴，抽中的機會調高
+const AI_ONLY_WEIGHT = 2; // AI 作畫時，優先出那些真人抽不到的題目
+const GROUP_REST_ROUNDS = 2; // 出過某個梗之後，隔這麼多輪才再出同一個梗
+const NOTE_MAX = 200; // 自訂題庫的「說明」與「畫法」各自最多幾個字
+const NOTE_READ_SECONDS = 10; // 候選題目附有說明時，多給畫手這麼久看
 // AI 猜題節奏。share：本輪時間過了這個比例才開始看圖猜；humans：或是這個比例的真人已經猜中；maxGuesses：每輪最多猜幾次
 export const AI_PACE = {
   easy: { share: 0.65, humans: 1, maxGuesses: 2 },
@@ -32,7 +40,8 @@ const AVATAR_COLORS = [
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const isHex = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
 const secs = ms => Math.round(ms / 100) / 10;
-const shuffle = arr => arr.map(v => [Math.random(), v]).sort((a, b) => a[0] - b[0]).map(v => v[1]);
+// 洗牌；weight 越大的越容易排在前面
+const shuffle = (arr, weight = () => 1) => arr.map(v => [Math.random() ** (1 / weight(v)), v]).sort((a, b) => b[0] - a[0]).map(v => v[1]);
 
 // 純繁體中文正規化：去除空白、標點符號與常見繁體量詞前綴（不做簡繁轉換）
 const bareText = s => String(s ?? '').toLowerCase().replace(/[\s\p{P}\p{S}]/gu, '');
@@ -43,13 +52,18 @@ export function normalizeAnswer(s) {
 
 // 大家猜題常帶語氣：「是不是蛋糕」「蛋糕嗎」「我猜蛋糕啦」。只拿掉輸入的頭尾語氣詞再比一次，
 // 答案本身不動，所以「酒吧」「哈哈鏡」這類題目不受影響
-const GUESS_LEAD_RE = /^(我覺得|我猜|感覺|看起來|好像|應該|可能|難道|該不會|會不會|不會|一定|絕對|肯定|答案|這個|那個|這|那|就|像|正在|在|是不是|是|喔|啊|欸|ㄟ|哈)+/;
-const GUESS_TAIL_RE = /(是不是|對不對|對吧|對嗎|是嗎|嗎|吧|啊|呀|呢|喔|哦|噢|啦|耶|欸|齁|嘛|ㄅ|ㄇ|ㄚ|w|哈|笑死|xd)+$/;
+const GUESS_LEADS = ['我覺得', '我猜', '感覺', '看起來', '好像', '應該', '可能', '難道', '該不會', '會不會', '不會', '一定', '絕對', '肯定', '答案', '這個', '那個', '這', '那', '就', '像', '正在', '在', '是不是', '是', '喔', '啊', '欸', 'ㄟ', '哈'];
+const GUESS_TAILS = ['是不是', '對不對', '對吧', '對嗎', '是嗎', '嗎', '吧', '啊', '呀', '呢', '喔', '哦', '噢', '啦', '耶', '欸', '齁', '嘛', 'ㄅ', 'ㄇ', 'ㄚ', 'w', '哈', '笑死', 'xd'];
 export function guessForms(text) {
-  const base = bareText(text);
-  const noTail = base.replace(GUESS_TAIL_RE, '');
-  const forms = [base, noTail, base.replace(GUESS_LEAD_RE, ''), noTail.replace(GUESS_LEAD_RE, '')];
-  return [...new Set(forms.flatMap(f => [f, normalizeAnswer(f)]).filter(Boolean))];
+  // 一次只拿掉一個語氣詞，每一步都留著比對。答案本身也可能以這些字開頭或結尾
+  // （「這裡是派大星」「歐啦歐啦」），一口氣拿光反而會把答案削掉
+  const forms = new Set([bareText(text)]);
+  for (const f of forms) { // Set 走訪時會包含途中新增的項目
+    if (forms.size > 120) break; // 整串「哈哈哈…」之類的不必拆到底
+    for (const w of GUESS_LEADS) if (f.length > w.length && f.startsWith(w)) forms.add(f.slice(w.length));
+    for (const w of GUESS_TAILS) if (f.length > w.length && f.endsWith(w)) forms.add(f.slice(0, -w.length));
+  }
+  return [...new Set([...forms].flatMap(f => [f, normalizeAnswer(f)]).filter(Boolean))];
 }
 
 // Gartic 風格「很接近了！」判斷（僅私密提示答題者本人，不洩露答案）
@@ -83,6 +97,8 @@ export function isCloseGuess(inputNorm, candidates) {
   return false;
 }
 
+const hideAnswer = r => ({ ...r, word: null, alias: [], near: [], candidates: [], notes: {}, about: '', draw: '' });
+
 function fail(msg, status = 400) {
   const err = new Error(msg);
   err.status = status;
@@ -95,14 +111,40 @@ function stamp() {
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-${String(d.getMilliseconds()).padStart(3, '0')}`;
 }
 
+// 給 AI 畫手的題目說明。大家是靠聯想在猜，所以要它畫有代表性的東西，而不是一張普通人像
+// 給猜手看的字數；英文題中間的空白不算（「Yuri is master」算 12 個字）
+export const answerLength = word => [...String(word ?? '').replace(/\s/g, '')].length;
+
+// 網路梗與自訂題庫的答案不一定是普通中文詞，要先提醒 AI 猜手（題庫名稱本來就公開，這段不會洩題）
+export function guessBrief(round) {
+  if (!round.memeWords && round.themeId !== 'custom') return '';
+  return (round.memeWords
+    ? '這個題庫是網路梗：答案可能是動漫或遊戲的角色與台詞、鄉民用語，'
+    : '這是玩家自己出的題庫：答案可能是一般詞彙，也可能是人名、網路梗或朋友間的玩笑，')
+    + '也可能是數字、英文或注音，請照原本的寫法作答。先想這個畫面會讓人聯想到什麼梗，不要只回答畫面上的物品。';
+}
+
+export function wordBrief(round) {
+  if (!round.about && !round.draw && !round.memeWords && round.themeId !== 'custom') return ''; // 一般題目不需要
+  const parts = [];
+  if (round.about) parts.push(`這題的由來：${round.about}`);
+  if (round.draw) parts.push(`建議畫法：${round.draw}`);
+  parts.push(round.about || round.draw
+    ? '請畫出上面最有代表性的物品、動作或場景，讓知道的人一看就聯想到。說明只有你看得到，不可以在聊天裡講出來。'
+    : '如果題目是人名、網路梗或流行語，請先想大家提到它會聯想到什麼物品、動作或場景，畫那些，不要只畫一個普通人；真的沒聽過，就照字面或諧音拆成看得懂的圖。');
+  parts.push('畫到真人時只畫中性的特徵與象徵物，不要醜化。');
+  return parts.join('');
+}
+
 export function parseCustomWordsText(rawText) {
   const list = [];
   const seen = new Set();
   for (const line of String(rawText ?? '').split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;
-    // 支援格式：「題目」或「題目:別名1,別名2」或「題目：別名1、別名2」
-    const match = trimmed.match(/^([^:：]+)(?:[:：](.+))?$/);
+    // 支援格式：「題目」「題目:別名1,別名2」，後面可再加「| 梗的說明 | 畫法建議 | 出自哪個梗」
+    const [head, about = '', draw = '', group = ''] = trimmed.split(/[|｜]/).map(s => s.trim());
+    const match = head.match(/^([^:：]+)(?:[:：](.+))?$/);
     if (!match) continue;
     const word = match[1].trim().slice(0, 24);
     if (!word || seen.has(word)) continue;
@@ -110,7 +152,7 @@ export function parseCustomWordsText(rawText) {
     const alias = match[2]
       ? match[2].split(/[,，、/]/).map(s => s.trim().slice(0, 24)).filter(Boolean)
       : [];
-    list.push({ word, alias });
+    list.push({ word, alias, about: about.slice(0, NOTE_MAX), draw: draw.slice(0, NOTE_MAX), group: group.slice(0, 24) });
   }
   return list;
 }
@@ -174,6 +216,7 @@ export class GameEngine extends EventEmitter {
     this.waitingForPlayers = false; // 比賽中人數不足 2 人，等人加入後自動繼續
     this.historyGames = this.scanRecentReplays();
     this.recentWords = this.scanRecentWords(); // 最近幾場出過的題目（越後面越新），抽題時盡量避開
+    this.pool = new WordPool(path.join(this.logDir, 'word-pool.json')); // 大家投稿的梗，以及誰懂誰不懂
   }
 
   loadThemes() {
@@ -188,10 +231,15 @@ export class GameEngine extends EventEmitter {
             id,
             name: data.name,
             description: data.description || '',
+            mix: data.mix !== false, // 設為 false 就不混進「大混合」（例如要懂梗才會的題庫）
             words: data.words.map(w => ({
               word: String(w.word).trim(),
               alias: Array.isArray(w.alias) ? w.alias : [],
               near: Array.isArray(w.near) ? w.near : [], // 猜這些不算對，但會提示「很接近了」
+              about: String(w.about ?? '').trim(), // 這題是什麼梗（作畫時只有畫手看得到，公布答案時給大家看）
+              draw: String(w.draw ?? '').trim(), // 建議怎麼畫（只給畫手）
+              group: String(w.group ?? '').trim(), // 出自哪個梗；同一個梗的題目不會同時出現在三選一
+              aiOnly: w.ai === true, // 大家都懂、但真人很難畫的題目：只有 AI 作畫時會抽到
             })),
           });
         }
@@ -204,6 +252,7 @@ export class GameEngine extends EventEmitter {
     // 大混合：不透露類別，猜手只知道字數（AI 靠「主題＋字數」縮小範圍的優勢也會變小）
     const mixed = new Map();
     for (const t of map.values()) {
+      if (!t.mix) continue;
       for (const w of t.words) {
         const same = mixed.get(w.word);
         if (!same) mixed.set(w.word, { ...w });
@@ -292,6 +341,58 @@ export class GameEngine extends EventEmitter {
       };
     }
     return this.themes.get(this.settings.themeId) || [...this.themes.values()][0];
+  }
+
+  // 這個題庫實際會出的題目。要懂梗的題庫會扣掉多數人沒聽過的，網路梗再加上大家投稿的
+  playableWords(theme) {
+    if (theme.mix !== false) return theme.words;
+    const builtIn = new Set(theme.words.map(w => w.word));
+    const all = theme.id !== MEME_THEME_ID ? theme.words : [
+      ...theme.words,
+      ...this.pool.words.filter(w => !builtIn.has(w.word)).map(w => ({ ...w, submitted: true })),
+    ];
+    const known = all.filter(w => !this.pool.isRetired(w.word));
+    return known.length >= 3 ? known : all;
+  }
+
+  voterId(playerId) {
+    return WordPool.voter(this.humans.get(playerId)?.clientId || playerId);
+  }
+
+  // 投稿一個梗。回傳給投稿者看的訊息；內容不會讓其他人看到
+  submitWord(playerId, { word, alias, about }) {
+    if (!this.humans.has(playerId)) fail('請先加入房間', 401);
+    const theme = this.themes.get(MEME_THEME_ID);
+    if (!theme) fail('這個房間沒有「網路梗」題庫');
+    const clean = String(word ?? '').replace(/\s+/g, ' ').trim();
+    if (!clean) fail('請先寫下題目');
+    if ([...clean].length > 24) fail('題目太長了，最多 24 個字');
+    if (!normalizeAnswer(clean)) fail('題目要有文字或數字，才猜得到');
+    const aliases = String(alias ?? '').split(/[,，、/;；]/).map(s => s.trim().slice(0, 24)).filter(normalizeAnswer).slice(0, 10);
+
+    const by = this.voterId(playerId);
+    const key = normalizeAnswer(clean);
+    const existing = [...theme.words, ...this.pool.words].find(w => [w.word, ...w.alias].some(a => normalizeAnswer(a) === key));
+    if (existing) {
+      this.pool.vote(existing.word, by, true);
+      return '這個梗本來就有了，已記下你也懂';
+    }
+    const full = this.pool.whyFull(by);
+    if (full) fail(full);
+    this.pool.add(by, { word: clean, alias: aliases, about: String(about ?? '').trim().slice(0, NOTE_MAX) });
+    this.touchStatics();
+    return '收到！';
+  }
+
+  removeSubmittedWord(playerId, word) {
+    if (!this.pool.remove(this.voterId(playerId), word)) return;
+    this.touchStatics();
+  }
+
+  // 題庫題數或自己的投稿清單變了，讓大家下次同步時重抓
+  touchStatics() {
+    this.staticVer = crypto.randomBytes(4).toString('hex');
+    this.emitBroadcast();
   }
 
   // 回傳目前大廳或比賽中的參賽選手陣列
@@ -643,13 +744,15 @@ export class GameEngine extends EventEmitter {
       drawer: r.drawer,
       drawerName: drawerObj?.name ?? r.drawer,
       timeLeft: r.phase === 'drawing' ? secs(Math.max(0, r.endAt - now)) : null,
-      hint: r.word && r.phase !== 'ready' ? `${[...r.word].length} 個字` : null,
+      hint: r.word && r.phase !== 'ready' ? `${answerLength(r.word)} 個字` : null,
       hasInk: hasInkFn ? hasInkFn(r.actions, now) : Boolean(r.actions?.length),
     };
 
     if (isDrawer) {
       if (r.phase === 'drawing') {
         s.word = r.word;
+        if (r.about) s.about = r.about;
+        if (r.draw) s.drawTips = r.draw;
         s.drawQueueSeconds = secs(Math.max(0, (r.actions.at(-1)?.end ?? now) - now));
       }
     } else {
@@ -660,7 +763,10 @@ export class GameEngine extends EventEmitter {
       s.aiGuessOpen = this.aiGuessOpen();
     }
 
-    if (r.phase === 'ended') s.word = r.word;
+    if (r.phase === 'ended') {
+      s.word = r.word;
+      if (r.about) s.about = r.about;
+    }
     s.correctPlayers = r.events
       .filter(e => e.type === 'correct')
       .map(e => ({ id: e.player, name: this.getPlayerById(e.player)?.name ?? e.player, rank: e.rank }));
@@ -679,8 +785,8 @@ export class GameEngine extends EventEmitter {
     s.message = {
       ready: '本輪準備倒數中，請呼叫 /api/state?wait=1 等候正式開局',
       drawing: isDrawer
-        ? `你是畫手！題目是「${r.word}」，請用 POST /api/draw 提交筆畫（嚴禁寫字）。feed 是大家的聊天，有人找你說話時可用 POST /api/say 簡短回應`
-        : '你是猜手！等 hasInk=true 時下載 GET /api/canvas.png 看圖（拿不到二進位圖檔就改用 /api/canvas.b64，回傳 JSON 的 base64 欄位），再用 POST /api/guess 猜繁體中文答案。aiGuessOpen=false 代表房主希望 AI 先讓真人猜，請等它變成 true 再送出答案。feed 是大家的聊天，可當線索，有人找你說話時可用 POST /api/say 簡短回應',
+        ? `你是畫手！題目是「${r.word}」，請用 POST /api/draw 提交筆畫（嚴禁寫字）。${wordBrief(r)}feed 是大家的聊天，有人找你說話時可用 POST /api/say 簡短回應`
+        : `你是猜手！${guessBrief(r)}等 hasInk=true 時下載 GET /api/canvas.png 看圖（拿不到二進位圖檔就改用 /api/canvas.b64，回傳 JSON 的 base64 欄位），再用 POST /api/guess 猜答案（中文請用繁體）。aiGuessOpen=false 代表房主希望 AI 先讓真人猜，請等它變成 true 再送出答案。feed 是大家的聊天，可當線索，有人找你說話時可用 POST /api/say 簡短回應`,
       ended: s.matchOver
         ? `整場比賽已結束！答案是「${r.word}」`
         : `本輪結束，答案是「${r.word}」。請呼叫 /api/state?wait=1&gameId=${base.gameId}&afterRound=${r.no} 等待下一輪`,
@@ -725,7 +831,7 @@ export class GameEngine extends EventEmitter {
     if (this.auto || !this.game) return;
     if (this.round?.phase === 'ready') {
       const human = Boolean(this.getPlayerById(this.round.drawer)?.human);
-      this.schedule(human ? 'auto-choose' : 'start', human ? this.settings.chooseSeconds : this.settings.readySeconds);
+      this.schedule(human ? 'auto-choose' : 'start', human ? this.chooseTime() : this.settings.readySeconds);
     } else if (this.round?.phase !== 'drawing' && !this.matchOver()) {
       this.schedule('next', this.settings.breakSeconds);
     }
@@ -1132,19 +1238,81 @@ export class GameEngine extends EventEmitter {
 
   wordPool() {
     if (!this.game) return [];
-    const used = new Set(this.game.usedWords);
+    const used = new Set([...this.game.usedWords, ...this.game.skippedWords]);
     return this.game.wordList.filter(w => !used.has(w.word));
   }
 
-  // 隨機抽 n 題，優先挑最近幾場沒出過的；都出過了才從最久以前的開始用
-  pickWords(n) {
+  // 真人畫手抽得到的題目；真的不夠分時才拿只給 AI 的來補
+  humanWordPool(need = 0) {
+    const all = this.wordPool();
+    const pool = all.filter(w => !w.aiOnly);
+    return pool.length >= need ? pool : all;
+  }
+
+  // 替畫手隨機抽 n 題，優先挑最近幾場沒出過的；都出過了才從最久以前的開始用
+  pickWords(n, forHuman) {
     const list = this.game.wordList;
     const known = new Set(list.map(w => w.word));
     const recent = this.recentWords.filter(w => known.has(w)).slice(-Math.floor(list.length * 0.6));
     const age = new Map(recent.map((w, i) => [w, i + 1]));
-    return shuffle(this.wordPool())
-      .sort((a, b) => (age.get(a.word) || 0) - (age.get(b.word) || 0))
-      .slice(0, n);
+    const played = new Set(this.game.usedWords.slice(-GROUP_REST_ROUNDS));
+    const playedGroups = new Set(list.filter(w => w.group && played.has(w.word)).map(w => w.group));
+    const weight = w => (w.submitted ? SUBMITTED_WEIGHT : 1) * (w.aiOnly ? AI_ONLY_WEIGHT : 1)
+      * (this.game.memeWords && this.pool.isDoubtful(w.word) ? 0.25 : 1);
+    const sorted = shuffle(forHuman ? this.humanWordPool(n) : this.wordPool(), weight).sort((a, b) =>
+      (forHuman ? a.aiOnly - b.aiOnly : 0) // 題目不夠分才會混進只給 AI 的，排最後
+      || playedGroups.has(a.group) - playedGroups.has(b.group) // 剛出過的梗排後面
+      || (age.get(a.word) || 0) - (age.get(b.word) || 0));
+
+    // 同一個梗只給一題，不懂那個梗的人才有別的可選；題庫不夠分時才放寬
+    const groups = new Set();
+    const picked = sorted.filter(w => !w.group || (!groups.has(w.group) && groups.add(w.group)));
+    if (picked.length < n) picked.push(...sorted.filter(w => !picked.includes(w)));
+    return picked.slice(0, n);
+  }
+
+  // 抽三題給真人畫手選
+  offerWords(rerolls) {
+    const r = this.round;
+    const choices = this.pickWords(3, true);
+    r.candidates = choices.map(w => w.word);
+    r.notes = Object.fromEntries(choices.filter(w => w.about || w.draw).map(w => [w.word, { about: w.about, draw: w.draw }]));
+    // 換掉的題目本場不再出現，所以剩下的要夠這場用才能換
+    const left = this.humanWordPool().length - choices.length;
+    r.rerolls = r.memeWords && left >= Math.max(3, this.game.totalRounds - this.game.rounds.length) ? rerolls : 0;
+  }
+
+  // 三題都沒聽過：記下來，換三題新的。left 是按下時畫面上還能換幾次，
+  // 對不上就是連按或網路慢造成的重複，不能把畫手還沒看到的題目也換掉
+  rerollWords(playerId, left) {
+    const r = this.round;
+    if (r?.phase !== 'ready' || left !== r.rerolls) return;
+    if (playerId !== r.drawer) fail('你不是本輪畫手', 403);
+    if (!r.rerolls) fail('這一輪不能再換題了');
+    for (const w of r.candidates) {
+      this.pool.vote(w, this.voterId(playerId), false);
+      this.game.skippedWords.push(w);
+    }
+    this.offerWords(r.rerolls - 1);
+    this.schedule('auto-choose', this.chooseTime());
+    this.emitBroadcast();
+  }
+
+  // 公布答案時按「沒聽過這個梗」；unknown 為 false 是收回
+  markUnknown(playerId, { round, unknown }) {
+    const r = this.round;
+    if (r?.phase !== 'ended' || r.uid !== round || !r.memeWords || !this.humans.has(playerId)) return; // 太晚按就算了
+    const understood = r.guesses[playerId]?.rank > 0 || (playerId === r.drawer && r.picked);
+    this.pool.vote(r.word, this.voterId(playerId), unknown ? false : (understood || null));
+    r.unknown = r.unknown.filter(id => id !== playerId);
+    if (unknown) r.unknown.push(playerId);
+    this.emitBroadcast();
+  }
+
+  // 候選題目有附說明時，多留一點時間給畫手看
+  chooseTime() {
+    const hasNotes = Object.keys(this.round?.notes || {}).length > 0;
+    return this.settings.chooseSeconds + (hasNotes ? NOTE_READ_SECONDS : 0);
   }
 
   matchOver() {
@@ -1172,7 +1340,7 @@ export class GameEngine extends EventEmitter {
       totals: this.game.totals,
       roster: this.game.roster,
       rounds: this.game.rounds,
-      usedWords: this.game.usedWords,
+      usedWords: this.round?.phase === 'drawing' ? this.game.usedWords.slice(0, -1) : this.game.usedWords, // 進行中的答案先不寫
     };
     // 寫檔失敗（磁碟滿、權限）只記錄，不能讓比賽卡死
     try {
@@ -1181,6 +1349,16 @@ export class GameEngine extends EventEmitter {
     } catch (err) {
       console.error('[寫入比賽紀錄失敗]', err.message);
     }
+  }
+
+  // 公布答案前，紀錄檔不寫答案。架在同一台主機上的 AI 也讀得到檔案，不能讓它有機會偷看
+  roundForDisk() {
+    const r = this.round;
+    if (r.phase === 'ended') return r;
+    return {
+      ...hideAnswer(r),
+      events: r.events.map(e => (e.type === 'correct' ? { ...e, text: undefined } : e)),
+    };
   }
 
   saveRound(immediate = true) {
@@ -1193,7 +1371,7 @@ export class GameEngine extends EventEmitter {
       try {
         fs.mkdirSync(this.gameDir(), { recursive: true });
         const file = path.join(this.gameDir(), this.roundFile(this.round.no));
-        const text = JSON.stringify({ ...this.round, players: this.getMatchPlayers() });
+        const text = JSON.stringify({ ...this.roundForDisk(), players: this.getMatchPlayers() });
         if (immediate) {
           fs.writeFileSync(file, text);
           return;
@@ -1219,6 +1397,7 @@ export class GameEngine extends EventEmitter {
   // 關閉伺服器前把還沒落盤的回合紀錄寫完
   flush() {
     if (this._saveRoundTimer) this.saveRound(true);
+    this.pool.flush();
   }
 
   schedule(action, seconds) {
@@ -1234,13 +1413,14 @@ export class GameEngine extends EventEmitter {
     if (roster.length < 2) fail('至少需要 2 位參賽者（真人或已啟用的 AI）才能開局');
 
     const theme = this.getActiveTheme();
-    if (!theme || theme.words.length < 3) {
+    const words = theme ? this.playableWords(theme) : [];
+    if (words.length < 3) {
       fail(this.settings.themeId === 'custom'
         ? '自訂題庫至少需要 3 個題目才能開局'
         : '題庫題目數量不足');
     }
 
-    const totalRounds = Math.min(this.effectiveTotalRounds(roster.length), theme.words.length);
+    const totalRounds = Math.min(this.effectiveTotalRounds(roster.length), words.length);
     const totals = Object.fromEntries(roster.map(p => [p.id, 0]));
 
     this.refreshReplays();
@@ -1256,7 +1436,18 @@ export class GameEngine extends EventEmitter {
       totals,
       rounds: [],
       usedWords: [],
-      wordList: theme.words.map(w => ({ word: w.word, alias: w.alias ?? [], near: w.near ?? [] })),
+      skippedWords: [], // 畫手沒聽過而換掉的題目
+      memeWords: theme.mix === false, // 要懂梗的題庫
+      wordList: words.map(w => ({
+        word: w.word,
+        alias: w.alias ?? [],
+        near: w.near ?? [],
+        about: w.about || '',
+        draw: w.draw || '',
+        group: w.group || '',
+        submitted: Boolean(w.submitted),
+        aiOnly: Boolean(w.aiOnly),
+      })),
     };
     this.round = null;
     this.auto = null;
@@ -1297,10 +1488,6 @@ export class GameEngine extends EventEmitter {
     const drawerObj = poolDrawers.find(p => p.id === forcedDrawerId)
       || poolDrawers.reduce((a, b) => ((lastDrawn.get(b.id) || 0) < (lastDrawn.get(a.id) || 0) ? b : a));
 
-    const candidates = drawerObj.human
-      ? this.pickWords(3).map(w => w.word)
-      : [];
-
     this.liveStroke = null;
     this.waitingForPlayers = false;
     this.opIds.clear();
@@ -1311,9 +1498,15 @@ export class GameEngine extends EventEmitter {
       roundSeconds: this.game.roundSeconds,
       maxGuesses: this.game.maxGuesses,
       theme: this.game.theme,
+      themeId: this.game.themeId,
+      memeWords: this.game.memeWords,
       drawer: drawerObj.id,
       drawerName: drawerObj.name,
-      candidates,
+      candidates: [],
+      notes: {},
+      rerolls: 0, // 還能換幾次題
+      picked: false, // 畫手自己選的題目（不是時間到自動選的）
+      unknown: [], // 公布答案後表示沒聽過的人
       word: null,
       alias: [],
       phase: 'ready',
@@ -1330,10 +1523,11 @@ export class GameEngine extends EventEmitter {
           .map(p => [p.id, { count: 0, rank: 0 }])
       ),
     };
+    if (drawerObj.human) this.offerWords(MAX_REROLLS);
     this.saveRound();
 
     if (drawerObj.human) {
-      this.schedule('auto-choose', this.settings.chooseSeconds);
+      this.schedule('auto-choose', this.chooseTime());
     } else {
       this.schedule('start', this.settings.readySeconds);
     }
@@ -1349,6 +1543,8 @@ export class GameEngine extends EventEmitter {
     if (!p?.human) fail('AI 畫手會自動抽題', 403);
     if (!this.round.candidates.includes(word)) fail('請從候選題目中選擇一個');
     const entry = this.game.wordList.find(w => w.word === word);
+    this.round.picked = true;
+    if (this.round.memeWords) this.pool.vote(word, this.voterId(playerId), true); // 三題裡選了它，表示懂這個梗
     this.startRoundInternal(entry);
     return { ok: true, word };
   }
@@ -1370,7 +1566,7 @@ export class GameEngine extends EventEmitter {
     if (!this.round || this.round.phase !== 'ready') return;
     let entry = wordEntry;
     if (!entry) {
-      [entry] = this.pickWords(1);
+      [entry] = this.pickWords(1, Boolean(this.getPlayerById(this.round.drawer)?.human));
       if (!entry) {
         this.auto = null;
         this.emitBroadcast();
@@ -1381,6 +1577,8 @@ export class GameEngine extends EventEmitter {
     this.round.word = entry.word;
     this.round.alias = entry.alias ?? [];
     this.round.near = entry.near ?? [];
+    this.round.about = entry.about || '';
+    this.round.draw = entry.draw || '';
     this.round.phase = 'drawing';
     this.round.startAt = Date.now();
     this.round.endAt = this.round.startAt + this.round.roundSeconds * 1000;
@@ -1406,6 +1604,8 @@ export class GameEngine extends EventEmitter {
   endRoundInternal(reason, scheduleNext = true) {
     if (!this.round || this.round.phase !== 'drawing') return;
     this.round.phase = 'ended';
+    this.round.candidates = []; // 沒選到的題目之後還會出現，不跟著答案一起公布
+    this.round.notes = {};
     this.round.endedAt = reason === 'time' ? this.round.endAt : Date.now();
     this.liveStroke = null;
 
@@ -1537,6 +1737,7 @@ export class GameEngine extends EventEmitter {
     // 名次看答對事件數，不看目前名單，才不會因為有人離開而重複
     g.rank = this.round.events.filter(e => e.type === 'correct').length + 1;
     const points = GUESSER_POINTS[g.rank - 1] ?? 1;
+    if (this.round.memeWords && this.humans.has(playerId)) this.pool.vote(this.round.word, this.voterId(playerId), true);
     this.addEvent({
       type: 'correct',
       player: playerId,
@@ -1810,22 +2011,15 @@ export class GameEngine extends EventEmitter {
   // ===== 序列化狀態給各客戶端（自動隱藏猜手不該看到的答案） =====
   roundViewFor(viewerId, actionsFrom = 0) {
     if (!this.round) return null;
-    const r = {
-      ...this.round,
+    const hidden = viewerId !== this.round.drawer && this.round.phase !== 'ended';
+    return {
+      ...(hidden ? hideAnswer(this.round) : this.round),
       actions: this.round.actions.slice(actionsFrom),
       events: this.round.events
         .filter(e => CLIENT_EVENT_TYPES.has(e.type))
         .map(e => (e.type === 'correct' ? { ...e, text: undefined } : e)),
-      wordLength: this.round.word ? [...this.round.word].length : 0,
+      wordLength: answerLength(this.round.word),
     };
-    const isDrawer = viewerId === this.round.drawer;
-    if (!isDrawer && this.round.phase !== 'ended') {
-      r.word = null;
-      r.alias = [];
-      r.near = [];
-      r.candidates = [];
-    }
-    return r;
   }
 
   // 前端目前已同步到哪裡；下次只送之後新增的部分
@@ -1881,12 +2075,11 @@ export class GameEngine extends EventEmitter {
       ...(sendStatics
         ? {
             personas: this.personas,
-            themes: [...this.themes.values()].map(t => ({
-              id: t.id,
-              name: t.name,
-              description: t.description,
-              count: t.words.length,
-            })),
+            themes: [...this.themes.values()].map(t => {
+              const words = this.playableWords(t);
+              return { id: t.id, name: t.name, description: t.description, count: words.length, submitted: words.filter(w => w.submitted).length, aiOnly: words.filter(w => w.aiOnly).length };
+            }),
+            myWords: me ? this.pool.mine(this.voterId(viewerId)) : [], // 只給投稿者自己
             replays: this.historyGames,
           }
         : {}),

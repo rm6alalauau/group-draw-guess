@@ -634,6 +634,18 @@ function dispatchPlayerCommand(playerId, msg, ws) {
     case 'choose_word':
       engine.chooseWord(playerId, msg.word);
       return {};
+    case 'reroll_words':
+      engine.rerollWords(playerId, msg.left);
+      return {};
+    case 'mark_unknown':
+      engine.markUnknown(playerId, { round: msg.round, unknown: Boolean(msg.unknown) });
+      return {};
+    case 'submit_word':
+      replyToast('ok', engine.submitWord(playerId, msg));
+      return { toast: toastPayload };
+    case 'remove_word':
+      engine.removeSubmittedWord(playerId, msg.word);
+      return {};
     case 'draw':
       engine.draw(playerId, msg.actions);
       return {};

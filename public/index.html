@@ -170,6 +170,18 @@
         </label>
       </section>
 
+      <section id="submit-section" class="drawer-section">
+        <h3>偷偷投稿網路梗</h3>
+        <div class="muted">寫下你覺得大家都懂的梗，會混進「網路梗」題庫。別人只看得到題數，看不到你投了什麼。</div>
+        <form id="submit-form" autocomplete="off">
+          <input id="submit-word" maxlength="24" enterkeyhint="next" placeholder="題目，例如：好棒3點了">
+          <input id="submit-alias" maxlength="100" enterkeyhint="next" placeholder="其他說法（可不填，用逗號隔開）">
+          <input id="submit-about" maxlength="200" enterkeyhint="send" placeholder="這是什麼梗（可不填，寫了比較好畫）">
+          <button type="submit" class="btn small primary">投稿</button>
+        </form>
+        <div id="my-words" class="selected-bots"></div>
+      </section>
+
       <section id="admin-section" class="drawer-section">
         <h3>管理員主控台（防 AI 失控／燒額度）</h3>
         <form id="admin-auth-form" class="host-row hidden" autocomplete="off">

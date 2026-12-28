@@ -93,6 +93,8 @@ const S = {
   availableModels: { gemini: null, openai: null }, // 從 /api/models 動態拉取
   loadingModels: false,
   themes: [],
+  myWords: [], // 自己投稿的梗（別人的看不到）
+  myUnknown: null, // { round, unknown }：剛按下的「沒聽過」，不等伺服器回應就先顯示
   game: null,
   round: null,
   chatLog: [],
@@ -565,9 +567,12 @@ function wordHtml(r, ph) {
   const show = ph === 'ended' || (REPLAY_URL && replayReveal) || (!REPLAY_URL && r.drawer === S.you);
   const chars = r.word ? [...r.word] : [];
   if (show && r.word) {
+    // 有空白的英文題（Yuri is master）一個單字一格，手機折行時才不會從單字中間斷開
+    const parts = r.word.trim().split(/\s+/);
+    if (parts.length > 1) return parts.map(p => `<span class="ch on whole">${esc(p)}</span>`).join('');
     return chars.map(ch => `<span class="ch on">${esc(ch)}</span>`).join('');
   }
-  const len = chars.length || r.wordLength || 0;
+  const len = chars.filter(ch => ch.trim()).length || r.wordLength || 0; // 英文題中間的空白不算字
   return '<span class="ch"></span>'.repeat(len) + `<span class="len">${len} 個字</span>`;
 }
 
@@ -718,9 +723,16 @@ function buildLobbyOverlayHtml() {
   ).join('') + `<option value="custom" ${st.themeId === 'custom' ? 'selected' : ''}>群組自訂題庫（已填 ${st.customWordsCount} 題）</option>`;
 
   const currentThemeObj = S.themes.find(t => t.id === st.themeId);
+  const extras = [
+    currentThemeObj?.submitted ? `${currentThemeObj.submitted} 題是大家偷偷投稿的` : '',
+    currentThemeObj?.aiOnly ? `${currentThemeObj.aiOnly} 題太難畫，只有 AI 畫的時候會出` : '',
+  ].filter(Boolean).join('，');
+  const pitchHtml = S.themes.some(t => t.id === 'memes')
+    ? '<div class="lobby-pitch"><span class="muted">想到大家都懂的梗？投進「網路梗」題庫，別人看不到內容</span><button type="button" class="btn small" data-open-submit>偷偷投稿</button></div>'
+    : '';
   const themeDesc = st.themeId === 'custom'
-    ? '每行輸入一題，可選用冒號加同義詞，例如：珍珠奶茶:珍奶,波霸奶茶'
-    : (currentThemeObj?.description || '');
+    ? '每行一題，冒號後面可加同義詞。冷門的梗建議用「|」補上說明和畫法，AI 才畫得出來：題目:同義詞 | 這是什麼梗 | 可以畫什麼 | 出自哪個梗（最後一格相同的題目不會同時出現在三選一）'
+    : (currentThemeObj?.description || '') + (extras ? `。其中 ${extras}` : '');
 
   const canControl = S.isHost || S.isAdmin;
   if (!canControl) {
@@ -744,6 +756,7 @@ function buildLobbyOverlayHtml() {
         <div class="lobby-block"><label class="lbl">作答方式</label><div><b>聊天即猜題（不限次數）</b></div></div>
         <div class="lobby-block"><label class="lbl">AI 猜題節奏</label><div><b>${esc(AI_LEVEL_LABELS[st.aiLevel] || '')}</b></div></div>
       </div>
+      ${pitchHtml}
     </div>`;
   }
 
@@ -779,11 +792,12 @@ function buildLobbyOverlayHtml() {
       <label class="lbl">選擇題庫主題（參考 Gartic.io 分類，純繁體中文）</label>
       <select id="lobby-theme">${themeOptions}</select>
       <div class="muted">${esc(themeDesc)}</div>
+      ${pitchHtml}
     </div>
 
     <div id="custom-words-box" class="lobby-block ${st.themeId === 'custom' ? '' : 'hidden'}">
       <label class="lbl">自訂題庫內容（每行一題，至少 3 題，填完點擊套用）</label>
-      <textarea id="lobby-custom-words" rows="4" placeholder="範例：&#10;珍珠奶茶:珍奶,波霸奶茶&#10;群組老大&#10;半夜吃鹽酥雞">${esc(S.customWordsDraft)}</textarea>
+      <textarea id="lobby-custom-words" rows="4" placeholder="範例：&#10;珍珠奶茶:珍奶,波霸奶茶&#10;半夜吃鹽酥雞&#10;驚訝皮卡丘:皮卡丘嚇到 | 皮卡丘張大嘴的截圖，用在早就知道的結果 | 黃色大臉、張開的嘴 | 皮卡丘">${esc(S.customWordsDraft)}</textarea>
       <div style="display:flex;justify-content:flex-end">
         <button type="button" id="btn-apply-custom" class="btn small">套用自訂題庫</button>
       </div>
@@ -838,14 +852,21 @@ function overlayHtml(r, ph, total, delta) {
     const chooseSec = autoLeft('auto-choose');
 
     if (!REPLAY_URL && r.drawer === S.you) {
-      const cd = chooseSec ? `<div class="countdown"><b>${chooseSec}</b>秒後自動幫你選題</div>` : '';
-      const btns = (r.candidates || []).map(w => `<button type="button" data-word="${esc(w)}">${esc(w)}</button>`).join('');
+      const cd = chooseSec ? `<div class="countdown"><b>${chooseSec}</b>秒後自動選</div>` : '';
+      const reroll = r.rerolls ? '<button type="button" class="btn small" data-reroll>都沒聽過，換三題</button>' : '';
+      const notes = r.notes || {};
+      const hasNotes = Object.keys(notes).length > 0;
+      const btns = (r.candidates || []).map(w => {
+        const { about, draw } = notes[w] || {};
+        const note = `${about ? `<small>${esc(about)}</small>` : ''}${draw ? `<small class="tip">可以畫：${esc(draw)}</small>` : ''}`;
+        return `<button type="button" data-word="${esc(w)}">${note ? `<b>${esc(w)}</b>${note}` : esc(w)}</button>`;
+      }).join('');
       return `<div class="card">
         ${ava(d)}
         <div class="sub">第 ${r.no} / ${r.totalRounds} 輪 · 主題「${esc(r.theme)}」</div>
         <h2>輪到你作畫！請三選一</h2>
-        <div class="choices">${btns}</div>
-        ${cd}
+        <div class="choices${hasNotes ? ' noted' : ''}">${btns}</div>
+        <div class="pick-foot">${reroll}${cd}</div>
       </div>`;
     }
 
@@ -881,6 +902,15 @@ function overlayHtml(r, ph, total, delta) {
       }
     }
 
+    // 公布答案時順手回報沒聽過的梗；太多人不懂的題目以後就不再出
+    let unknownHtml = '';
+    if (!REPLAY_URL && r.memeWords) {
+      const mine = S.myUnknown?.round === r.uid ? S.myUnknown.unknown : r.unknown.includes(S.you);
+      const others = r.unknown.filter(id => id !== S.you).length;
+      const count = others + (mine ? 1 : 0);
+      unknownHtml = `<button type="button" class="btn small${mine ? ' on' : ''}" data-unknown="${mine ? '' : '1'}">${mine ? `${icon('check')}沒聽過` : '沒聽過這個梗'}${count ? `（${count} 人）` : ''}</button>`;
+    }
+
     const nextSec = autoLeft('next');
     const nextHtml = S.waiting && !REPLAY_URL
       ? waitingHtml()
@@ -888,9 +918,10 @@ function overlayHtml(r, ph, total, delta) {
     return `<div class="card">
       <div class="sub">本輪答案</div>
       <h1>${esc(r.word)}</h1>
+      ${r.about ? `<div class="about">${esc(r.about)}</div>` : ''}
       <div class="gains">${gains}</div>
       ${finalHtml}
-      ${nextHtml}
+      <div class="pick-foot">${unknownHtml}${nextHtml}</div>
     </div>`;
   }
 
@@ -961,6 +992,10 @@ function updateChatInput() {
 
 function updateDrawerPanel() {
   if (REPLAY_URL) return;
+  $('#submit-section').classList.toggle('hidden', !S.themes.some(t => t.id === 'memes'));
+  setEl('#my-words', S.myWords.map(w =>
+    `<span class="bot-chip" title="${esc(w.about)}">${esc(w.word)}<button type="button" data-remove-word="${esc(w.word)}" title="刪掉這一題">×</button></span>`
+  ).join(''), true);
   const canHost = S.isHost || S.isAdmin;
   $('#host-controls').classList.toggle('hidden', !canHost);
   if (canHost) {
@@ -1130,6 +1165,7 @@ function updateUI() {
       modelsCount: [S.availableModels.gemini?.models?.length, S.availableModels.openai?.models?.length, S.availableModels.gemini?.error, S.availableModels.openai?.error],
       humans: S.players.filter(p => p.human).map(p => [p.id, p.connected]),
       agents: S.players.filter(p => p.externalAgent).map(p => [p.id, p.connected]),
+      themeCounts: S.themes.map(t => t.count),
     });
     if (sig !== S.lobbyRenderSig) {
       // 重繪前先記住使用者在下拉選單選好的模型，避免點「加入」後跳回第一個
@@ -1217,13 +1253,19 @@ function sendDrawHttp(ops) {
 function flushPendingOps() {
   if (!canDraw() || !S.pendingOps.length || httpDrawBusy) return;
   const t = Date.now();
-  const lost = op => (op.via ? op.via !== S.ws || t - op.sentAt > 20_000 : t - op.sentAt > 4000);
+  const lost = op => (op.via ? op.via !== S.ws || t - op.sentAt > 8000 : t - op.sentAt > 4000);
   if (!lost(S.pendingOps[0])) return;
   sendDraw(S.pendingOps.slice(0, 40));
 }
 
 function dropPendingOps(ids) {
   const gone = new Set(ids);
+  const newest = S.pendingOps.filter(op => gone.has(op.clientOpId)).at(-1);
+  // 同一條連線會照順序送達：後面的筆畫都確認了，前面還沒確認的就是掉了，下次檢查立刻補送（伺服器會去重）
+  for (const op of S.pendingOps) {
+    if (op === newest) break;
+    if (newest && op.via === newest.via) op.sentAt = 0;
+  }
   S.pendingOps = S.pendingOps.filter(op => !gone.has(op.clientOpId));
 }
 
@@ -1550,6 +1592,25 @@ $('#overlay').addEventListener('click', e => {
     if (canFullscreen && !document.fullscreenElement && localStorage.getItem('draw_fullscreen') === '1') enterFullscreen();
     return;
   }
+  const rerollBtn = e.target.closest('[data-reroll]');
+  if (rerollBtn) {
+    rerollBtn.disabled = true; // 等新題目來，避免連按一次換掉兩批
+    sendWs({ type: 'reroll_words', left: S.round?.rerolls });
+    return;
+  }
+  const unknownBtn = e.target.closest('[data-unknown]');
+  if (unknownBtn && S.round) {
+    S.myUnknown = { round: S.round.uid, unknown: Boolean(unknownBtn.dataset.unknown) };
+    sendWs({ type: 'mark_unknown', ...S.myUnknown });
+    updateUI();
+    return;
+  }
+  if (e.target.closest('[data-open-submit]')) {
+    setDrawerOpen(true);
+    $('#submit-section').scrollIntoView({ block: 'start' });
+    $('#submit-word').focus();
+    return;
+  }
   const startBtn = e.target.closest('#btn-start-match');
   if (startBtn && !startBtn.disabled) {
     startBtn.disabled = true;
@@ -1667,6 +1728,19 @@ $('#admin-auth-form').addEventListener('submit', async e => {
   } catch (err) {
     toast(err.message, 'err');
   }
+});
+
+// 偷偷投稿：送出後清空並回到第一格，方便一題接一題
+$('#submit-form').addEventListener('submit', e => {
+  e.preventDefault();
+  const [word, alias, about] = ['#submit-word', '#submit-alias', '#submit-about'].map(sel => $(sel).value.trim());
+  if (!word) return toast('請先寫下題目', 'warn');
+  if (sendWs({ type: 'submit_word', word, alias, about })) $('#submit-form').reset();
+  $('#submit-word').focus();
+});
+$('#my-words').addEventListener('click', e => {
+  const b = e.target.closest('[data-remove-word]');
+  if (b) sendWs({ type: 'remove_word', word: b.dataset.removeWord });
 });
 
 $('#drawer-panel').addEventListener('click', e => {
@@ -1838,6 +1912,7 @@ function applyServerState(d, sentAt = 0) {
     S.themes = d.themes;
     S.personas = d.personas || {};
     S.replays = d.replays || [];
+    S.myWords = d.myWords || [];
   }
   S.players = d.players || [];
   S.byId = Object.fromEntries(S.players.map(p => [p.id, p]));

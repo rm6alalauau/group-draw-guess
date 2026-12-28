@@ -1,6 +1,6 @@
 // AI 選手自動作畫、看圖猜詞與人設互動控制器
 import { callBotJson } from './ai-providers.js';
-import { AI_PACE } from './game-engine.js';
+import { AI_PACE, answerLength, guessBrief, wordBrief } from './game-engine.js';
 import {
   CANVAS_W,
   CANVAS_H,
@@ -54,7 +54,7 @@ const GUESS_SCHEMA = {
   type: 'object',
   properties: {
     action: { type: 'string', enum: ['guess', 'wait', 'say'] },
-    guess: { type: 'string', description: '純繁體中文猜題答案（僅在 action=guess 時填寫）' },
+    guess: { type: 'string', description: '猜題答案，用繁體中文；答案本來就是數字、英文或注音時照原樣寫（僅在 action=guess 時填寫）' },
     say: { type: 'string', description: '可選，簡短一句符合人設的純繁體中文吐槽或互動（不超過 20 字，不可洩露答案）' },
   },
   required: ['action'],
@@ -332,13 +332,18 @@ export class BotRunner {
       '- {"tool":"fill","color":"#ffcc00","at":[x,y]}（油漆桶填色，請點在已封閉區域內部）',
     ].join('\n');
 
+    // 梗要靠場景、招牌動作和道具一起撐，一般的筆數常常只夠畫出一個普通人
+    const amount = round.memeWords
+      ? '建議 18~28 筆 pen/fill：先畫主角的大輪廓與招牌配色、髮型或動作，再畫一定會聯想到的道具，最後才是場景'
+      : '建議 10~20 筆 pen/fill，善用對比色，由大輪廓畫到小特徵';
     const pass1Prompt = [
       `本輪主題：「${round.theme}」`,
       `你要畫的題目是：「${round.word}」`,
+      wordBrief(round),
       '近期聊天紀錄（越下面越新）：',
       formatRecentFeed(this.engine, bot.id),
-      '請先畫出最具辨識度的完整主體輪廓、關鍵細節與配色（建議 10~20 筆 pen/fill，善用對比色，由大輪廓畫到小特徵），並附帶一句符合你人設的短開場白（絕不可洩題）。',
-    ].join('\n');
+      `請先畫出最具辨識度的完整主體輪廓、關鍵細節與配色（${amount}），並附帶一句符合你人設的短開場白（絕不可洩題）。`,
+    ].filter(Boolean).join('\n');
 
     this.markChatSeen(bot);
     // 第一筆失敗就重試一次；兩次都不行就結束本輪，不讓大家對著空白畫布乾等
@@ -413,10 +418,11 @@ export class BotRunner {
       const png = renderCanvasToPng(currentRound.actions, Date.now(), 0.5);
       const pass2Prompt = [
         `題目依然是：「${currentRound.word}」（主題：${currentRound.theme}），剩餘約 ${Math.round(timeLeft)} 秒。`,
+        wordBrief(currentRound),
         '附圖是你目前畫在畫布上的樣子。近期聊天與猜錯紀錄（越下面越新）：',
         formatRecentFeed(this.engine, bot.id),
         '請再補 4~10 筆關鍵特徵或背景提示（依然嚴禁寫任何文字、字母或數字），讓大家更容易猜出來！同時用一句 20 字內的短話回應大家的猜測（不可洩露答案）。',
-      ].join('\n');
+      ].filter(Boolean).join('\n');
 
       const res2 = await callBotJson({
         provider: bot.provider,
@@ -463,9 +469,9 @@ export class BotRunner {
       `【你的角色人設】你是「${bot.name}」（外號：${bot.nickname || bot.name}）。${bot.style || ''}`,
       `【同場玩家】${opponents || '群組朋友'}。`,
       CHAT_RULES,
-      '【規則】仔細看附圖畫布與字數提示，猜出畫手畫的純繁體中文詞彙。',
+      '【規則】仔細看附圖畫布與字數提示，猜出畫手畫的詞彙。答案用繁體中文，題目本來就是數字或英文時照原樣寫。',
       '- 若畫面線條還太少看不出頭緒，回傳 {"action":"wait"} 或偶爾 {"action":"say","say":"簡短吐槽"}。',
-      '- 若有把握或有不錯的推測，回傳 {"action":"guess","guess":"純繁體答案","say":"可選短句（<=20字）"}。',
+      '- 若有把握或有不錯的推測，回傳 {"action":"guess","guess":"你猜的答案","say":"可選短句（<=20字）"}。',
       '- 絕對不要猜已經被猜錯過的詞（包含別人在聊天室猜過、但沒有顯示猜對的）！不要在 say 裡面說出你的猜測答案。',
       '- 只能輸出合法 JSON 物件。',
     ].join('\n');
@@ -495,7 +501,7 @@ export class BotRunner {
         this.markChatSeen(bot);
         const png = renderCanvasToPng(round.actions, now, 0.5);
         const drawer = this.engine.getPlayerById(round.drawer);
-        const wordLen = [...(round.word || '')].length;
+        const wordLen = answerLength(round.word);
 
         const userPrompt = [
           `主題：「${round.theme}」｜畫手：${drawer?.name || round.drawer}`,
@@ -505,7 +511,8 @@ export class BotRunner {
           '近期聊天與猜錯紀錄（越下面越新）：',
           formatRecentFeed(this.engine, bot.id),
           ...(addressed ? ['剛剛有人在聊天室找你說話，請務必在 say 回應他。'] : []),
-          '請看圖決定 action（guess / wait / say），答案必須是純繁體中文。',
+          ...(guessBrief(round) ? [guessBrief(round)] : []),
+          '請看圖決定 action（guess / wait / say）；中文答案一律用繁體字。',
         ].join('\n');
 
         try {
