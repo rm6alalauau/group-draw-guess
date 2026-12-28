@@ -4,6 +4,7 @@ import { AI_PACE, answerLength, guessBrief, wordBrief } from './game-engine.js';
 import {
   CANVAS_W,
   CANVAS_H,
+  containFills,
   renderCanvasToPng,
   hasVisibleInk,
   getCanvasSignature,
@@ -33,7 +34,7 @@ const DRAW_SCHEMA = {
         type: 'object',
         properties: {
           tool: { type: 'string', enum: ['pen', 'eraser', 'fill', 'line', 'rect', 'rect_fill', 'circle', 'circle_fill'] },
-          color: { type: 'string', description: '#rrggbb 十六進位色碼' },
+          color: { type: 'string', description: '#rrggbb 十六進位色碼，每一筆都要寫' },
           size: { type: 'integer', description: '線條粗細 3~28' },
           points: {
             type: 'array',
@@ -43,7 +44,7 @@ const DRAW_SCHEMA = {
           from: { type: 'array', items: { type: 'number' } },
           to: { type: 'array', items: { type: 'number' } },
         },
-        required: ['tool'],
+        required: ['tool', 'color'],
       },
     },
   },
@@ -86,25 +87,39 @@ const CSS_COLORS = {
   cream: '#fffdd0', peach: '#ffdab9',
 };
 
-function normalizeColor(raw) {
-  if (typeof raw !== 'string') return '#000000';
+const hex2 = n => Math.min(255, Math.round(+n)).toString(16).padStart(2, '0');
+
+// 看不懂或沒寫顏色時回傳 null，由呼叫的地方決定怎麼補
+function parseColor(raw) {
+  if (typeof raw !== 'string') return null;
   const s = raw.trim().toLowerCase();
-  if (/^#[0-9a-f]{6}$/.test(s)) return s;
+  const long = s.match(/^(?:#|0x)?([0-9a-f]{6})(?:[0-9a-f]{2})?$/);
+  if (long) return `#${long[1]}`;
+  const rgb = s.match(/^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/);
+  if (rgb) return `#${rgb.slice(1).map(hex2).join('')}`;
   if (/^#[0-9a-f]{3}$/.test(s)) {
     return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
   }
-  const key = s.replace(/[\s_-]/g, '');
-  if (CSS_COLORS[key]) return CSS_COLORS[key];
-  return '#000000';
+  return CSS_COLORS[s.replace(/[\s_-]/g, '')] || null;
 }
+
+const MAX_BOT_ACTIONS = 60; // 一次作畫最多收幾筆；太少會把畫到一半的細節截掉
 
 function sanitizeActions(rawActions) {
   if (!Array.isArray(rawActions)) return [];
   const valid = [];
-  for (const a of rawActions.slice(0, 35)) {
+  const uncolored = [];
+  for (const a of rawActions.slice(0, MAX_BOT_ACTIONS)) {
     if (!a || typeof a !== 'object') continue;
-    const tool = a.tool;
-    const color = normalizeColor(a.color);
+    const parsed = parseColor(a.color);
+    const color = parsed || '#000000';
+    let tool = a.tool;
+    if (!parsed && tool !== 'eraser') {
+      uncolored.push(a.color);
+      // 不知道要塗什麼顏色時只留輪廓，不然整片塗黑會把其他東西蓋掉
+      if (tool === 'fill') continue;
+      tool = String(tool).replace('_fill', '');
+    }
 
     if (tool === 'fill') {
       if (Array.isArray(a.at) && Number.isFinite(+a.at[0]) && Number.isFinite(+a.at[1])) {
@@ -129,6 +144,7 @@ function sanitizeActions(rawActions) {
       valid.push({ tool, color: tool === 'eraser' ? '#ffffff' : color, size, points: pts });
     }
   }
+  if (uncolored.length) console.warn(`[AI 作畫] ${uncolored.length} 筆沒有可用的顏色，例如 ${JSON.stringify(uncolored[0])}`);
   return valid;
 }
 
@@ -329,7 +345,8 @@ export class BotRunner {
       '- {"tool":"line","color":"#000000","size":6,"from":[x1,y1],"to":[x2,y2]}（直線）',
       '- {"tool":"rect","color":"#000000","size":6,"from":[x1,y1],"to":[x2,y2]} / "rect_fill"（空心／實心矩形）',
       '- {"tool":"circle","color":"#000000","size":6,"from":[x1,y1],"to":[x2,y2]} / "circle_fill"（空心／實心圓形與橢圓）',
-      '- {"tool":"fill","color":"#ffcc00","at":[x,y]}（油漆桶填色，請點在已封閉區域內部）',
+      '- {"tool":"fill","color":"#ffcc00","at":[x,y]}（油漆桶填色，只能點在封閉區域內部；用 pen 畫輪廓時最後一點要回到第一點，不然顏色會漏出去）',
+      `每一筆都要寫 color。相鄰的東西用不同顏色，不要在同色色塊上畫同色細節。要塗整片背景，請在最前面用 rect_fill 從 [0,0] 到 [${CANVAS_W},${CANVAS_H}]。`,
     ].join('\n');
 
     // 梗要靠場景、招牌動作和道具一起撐，一般的筆數常常只夠畫出一個普通人
@@ -361,7 +378,7 @@ export class BotRunner {
 
         if (!this.isStillCurrent(roundKey, bot.id)) return;
 
-        const actions1 = sanitizeActions(res1?.actions);
+        const actions1 = containFills(round.actions, sanitizeActions(res1?.actions));
         if (!actions1.length) throw new Error('AI 沒有回傳任何可用筆畫');
         this.engine.draw(bot.id, actions1);
         if (res1?.say && String(res1.say).trim()) {
@@ -436,7 +453,7 @@ export class BotRunner {
       });
 
       if (!this.isStillCurrent(roundKey, bot.id)) return;
-      const actions2 = sanitizeActions(res2?.actions);
+      const actions2 = containFills(currentRound.actions, sanitizeActions(res2?.actions));
       if (actions2.length) {
         this.engine.draw(bot.id, actions2);
       }

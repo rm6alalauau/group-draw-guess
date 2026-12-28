@@ -346,7 +346,7 @@ main { flex: 1; display: flex; gap: 12px; min-height: 0; min-width: 0; width: 10
 }
 .lobby-block select:focus, .lobby-block input:focus, .lobby-block textarea:focus { border-color: var(--ink); }
 
-.vendor-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.vendor-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .vendor-card {
   display: flex; flex-direction: column; gap: 7px; padding: 10px 12px;
   border-radius: 10px; border: 1.5px solid var(--border); background: var(--surface-alt);
@@ -581,7 +581,7 @@ main { flex: 1; display: flex; gap: 12px; min-height: 0; min-width: 0; width: 10
   .lobby-actions { bottom: -14px; }
   #overlay h1 { font-size: 24px; }
   #overlay h2 { font-size: 17px; }
-  .lobby-grid, .vendor-grid { grid-template-columns: 1fr; }
+  .lobby-grid, .vendor-grid { grid-template-columns: minmax(0, 1fr); }
   /* 選附有說明的題目時還沒開始畫，空間先給題目，三題才能一次看完 */
   #board-wrap:has(.choices.noted) { width: 100%; height: 72dvh; aspect-ratio: auto; }
   body:has(.choices.noted) #mobile-tabs { display: none; }

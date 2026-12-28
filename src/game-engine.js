@@ -1722,7 +1722,11 @@ export class GameEngine extends EventEmitter {
 
   isCorrectAnswer(text) {
     const answers = new Set([this.round.word, ...(this.round.alias || [])].map(normalizeAnswer));
-    return guessForms(text).some(f => answers.has(f));
+    if (guessForms(text).some(f => answers.has(f))) return true;
+    // 梗的說法很多，猜「安妮亞的笑」不該比只猜「安妮亞」差：短短一句裡完整講出答案就算對
+    const said = bareText(text);
+    return this.round.memeWords && !/不是|不會|沒有/.test(said)
+      && [...answers].some(a => a.length >= 3 && /\p{Script=Han}/u.test(a) && said.includes(a) && said.length <= a.length + 4);
   }
 
   isNearAnswer(text) {
@@ -1932,7 +1936,7 @@ export class GameEngine extends EventEmitter {
     const player = this.getPlayerById(playerId);
     const isHuman = Boolean(player?.human);
     // 斷線重連後前端會補送未確認的筆畫，已收過的直接略過
-    const fresh = actions.slice(0, 40).filter(a => !(a?.clientOpId && this.opIds.has(String(a.clientOpId).slice(0, 48))));
+    const fresh = actions.slice(0, 60).filter(a => !(a?.clientOpId && this.opIds.has(String(a.clientOpId).slice(0, 48))));
     const cleaned = fresh.map(a => this.cleanAction(a));
     for (const a of cleaned) if (a.clientOpId) this.opIds.add(a.clientOpId);
     const now = Date.now();

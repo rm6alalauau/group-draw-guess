@@ -245,7 +245,8 @@ function drawShape(rgba, w, h, action, scale) {
   }
 }
 
-function floodFill(rgba, w, h, sx, sy, hex) {
+// 回傳填到的格數與有沒有碰到畫布邊緣；dry 只計算、不上色
+function floodFill(rgba, w, h, sx, sy, hex, dry = false) {
   const x = Math.min(w - 1, Math.max(0, Math.round(sx)));
   const y = Math.min(h - 1, Math.max(0, Math.round(sy)));
   const [fr, fg, fb] = parseHexColor(hex);
@@ -254,11 +255,13 @@ function floodFill(rgba, w, h, sx, sy, hex) {
   const tr = rgba[sIdx];
   const tg = rgba[sIdx + 1];
   const tb = rgba[sIdx + 2];
-  if (tr === fr && tg === fg && tb === fb) return;
+  if (tr === fr && tg === fg && tb === fb) return { count: 0, edge: false };
 
   const seen = new Uint8Array(w * h);
   const stack = new Int32Array(w * h);
   let sp = 0;
+  let count = 0;
+  let edge = false;
   stack[sp++] = start;
   seen[start] = 1;
 
@@ -272,17 +275,22 @@ function floodFill(rgba, w, h, sx, sy, hex) {
     ) {
       continue;
     }
-    rgba[idx] = fr;
-    rgba[idx + 1] = fg;
-    rgba[idx + 2] = fb;
-    rgba[idx + 3] = 255;
+    if (!dry) {
+      rgba[idx] = fr;
+      rgba[idx + 1] = fg;
+      rgba[idx + 2] = fb;
+      rgba[idx + 3] = 255;
+    }
 
+    count++;
     const px = pos % w;
+    if (px === 0 || px === w - 1 || pos < w || pos >= w * (h - 1)) edge = true;
     if (px > 0 && !seen[pos - 1]) { seen[pos - 1] = 1; stack[sp++] = pos - 1; }
     if (px < w - 1 && !seen[pos + 1]) { seen[pos + 1] = 1; stack[sp++] = pos + 1; }
     if (pos >= w && !seen[pos - w]) { seen[pos - w] = 1; stack[sp++] = pos - w; }
     if (pos < w * (h - 1) && !seen[pos + w]) { seen[pos + w] = 1; stack[sp++] = pos + w; }
   }
+  return { count, edge };
 }
 
 const INK_TOOLS = new Set(['pen', 'fill', 'line', 'rect', 'rect_fill', 'circle', 'circle_fill']);
@@ -328,6 +336,63 @@ export function hasVisibleInk(actions, atTime = Date.now()) {
 // 否則每位 AI 每次看圖都從第一筆重算，主機慢的時候會讓全房的即時同步一起停住
 const baseCache = new WeakMap(); // actions -> Map<scale, { ids, rgba }>
 
+function paint(rgba, w, h, a, scale) {
+  if (a.tool === 'clear') clearBuffer(rgba);
+  else if (a.tool === 'fill') floodFill(rgba, w, h, a.at[0] * scale, a.at[1] * scale, a.color);
+  else if (SHAPE_TOOLS.has(a.tool)) drawShape(rgba, w, h, a, scale);
+  else drawStroke(rgba, w, h, a, scale, 1);
+}
+
+const insidePolygon = ([x, y], pts) => pts.reduce((inside, [x1, y1], i) => {
+  const [x2, y2] = pts.at(i - 1);
+  return (y1 > y) !== (y2 > y) && x < ((x2 - x1) * (y - y1)) / (y2 - y1) + x1 ? !inside : inside;
+}, false);
+
+const LEAK_AREA = 0.25; // 碰到畫布邊緣又超過這個比例，才當作顏色漏出去（人物的身體本來就常常畫到邊）
+
+// AI 常常輪廓頭尾沒接起來就用油漆桶，顏色漏出去會把整張圖蓋掉。
+// 先試著把輪廓接起來；還是會漏、又不像是在塗背景，就不要這一筆
+export function containFills(actions, added, scale = 0.5) {
+  const w = Math.round(CANVAS_W * scale);
+  const h = Math.round(CANVAS_H * scale);
+  const { done } = resolveVisibleActions(actions, Infinity);
+  const rgba = new Uint8Array(w * h * 4);
+  clearBuffer(rgba);
+  for (const a of done) paint(rgba, w, h, a, scale);
+  let blank = !done.length;
+  const out = [];
+
+  for (const a of added) {
+    if (a.tool === 'fill') {
+      const [x, y] = a.at;
+      const spread = buf => {
+        const { count, edge } = floodFill(buf, w, h, x * scale, y * scale, a.color, true);
+        return edge ? count / (w * h) : 0;
+      };
+      const area = spread(rgba);
+      if (area >= LEAK_AREA && !blank) {
+        const open = out.findLast(o => o.tool === 'pen' && o.points.length > 2 && insidePolygon(a.at, o.points));
+        const seal = open && { tool: 'line', color: open.color, size: open.size, from: open.points.at(-1), to: open.points[0] };
+        const sealed = seal && rgba.slice();
+        if (sealed) paint(sealed, w, h, seal, scale);
+        if (sealed && spread(sealed) < LEAK_AREA) {
+          out.push(seal);
+          paint(rgba, w, h, seal, scale);
+        } else {
+          const nearEdge = Math.min(x, y, CANVAS_W - x, CANVAS_H - y) <= 60;
+          const [r, g, b] = parseHexColor(a.color);
+          const light = 0.299 * r + 0.587 * g + 0.114 * b >= 140;
+          if (!nearEdge || !(light || area < 0.45)) continue;
+        }
+      }
+    }
+    blank = false;
+    out.push(a);
+    paint(rgba, w, h, a, scale);
+  }
+  return out;
+}
+
 function renderDone(actions, done, w, h, scale) {
   const byScale = baseCache.get(actions) || new Map();
   baseCache.set(actions, byScale);
@@ -338,12 +403,7 @@ function renderDone(actions, done, w, h, scale) {
     byScale.set(scale, base);
   }
   const { rgba } = base;
-  for (const a of done.slice(base.ids.length)) {
-    if (a.tool === 'clear') clearBuffer(rgba);
-    else if (a.tool === 'fill') floodFill(rgba, w, h, a.at[0] * scale, a.at[1] * scale, a.color);
-    else if (SHAPE_TOOLS.has(a.tool)) drawShape(rgba, w, h, a, scale);
-    else drawStroke(rgba, w, h, a, scale, 1);
-  }
+  for (const a of done.slice(base.ids.length)) paint(rgba, w, h, a, scale);
   base.ids = done.map(a => a.id);
   return rgba;
 }
